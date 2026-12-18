@@ -21,41 +21,21 @@
     </p>
   </description>
   <launchable type="desktop-id">io.github.flatpak-batch-installer.desktop</launchable>
-  <url type="homepage">https://github.com/ell-shad/flatpak-batch-installer</url>
-  <url type="bugtracker">https://github.com/ell-shad/flatpak-batch-installer/issues</url>
+  <url type="homepage">https://github.com/ell-shad/flatpak-batch-installer-rs</url>
+  <url type="bugtracker">https://github.com/ell-shad/flatpak-batch-installer-rs/issues</url>
   <developer id="io.github.ell-shad">
     <name>Flatpak Batch Installer contributors</name>
   </developer>
   <content_rating type="oars-1.1" />
   <releases>
-    <release version="0.6.1" date="2026-10-09">
+    <release version="1.0.0-rc.2" date="2026-12-18">
       <description>
-        <p>Working AppImage contents; new .deb package for Debian family.</p>
+        <p>App update check, Flatpak transaction guard, and .deb, AppImage and tarball packages for x86_64 and aarch64.</p>
       </description>
     </release>
-    <release version="0.6.0" date="2026-10-09">
+    <release version="0.1.0" date="2026-12-18">
       <description>
-        <p>Keyboard shortcuts; license is now GNU GPLv3 or later.</p>
-      </description>
-    </release>
-    <release version="0.5.0" date="2026-10-09">
-      <description>
-        <p>Modern Bootstrap-style themes with built-in fallback.</p>
-      </description>
-    </release>
-    <release version="0.4.0" date="2026-10-09">
-      <description>
-        <p>Renamed to Flatpak Batch Installer; UI polish without new dependencies.</p>
-      </description>
-    </release>
-    <release version="0.3.0" date="2026-10-09">
-      <description>
-        <p>Help and About dialogs, app icon and artwork, desktop integration files, AppImage/Flatpak/pip packaging.</p>
-      </description>
-    </release>
-    <release version="0.2.0" date="2026-10-07">
-      <description>
-        <p>Package layout, pagination, dark mode, installed detection, scope switch, save/load selections, CLI mode.</p>
+        <p>Initial Rust rewrite with egui GUI, catalog and installed-app tabs, preflight review, batch install and uninstall, cache, logs and crash reports.</p>
       </description>
     </release>
   </releases>
