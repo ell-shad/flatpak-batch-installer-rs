@@ -124,4 +124,82 @@ mod tests {
         assert!(Version::parse("1.2.3.4").is_none());
         assert!(Version::parse("1.2.3-").is_none());
     }
+
+    #[test]
+    fn parses_release_tags_and_build_metadata() {
+        let parsed = Version::parse("  V2.10.3-rc.1+linux.x86_64 ").unwrap();
+        assert_eq!(parsed.major, 2);
+        assert_eq!(parsed.minor, 10);
+        assert_eq!(parsed.patch, 3);
+        assert_eq!(parsed.prerelease, vec!["rc".to_owned(), "1".to_owned()]);
+
+        let short = Version::parse("1.4").unwrap();
+        assert_eq!((short.major, short.minor, short.patch), (1, 4, 0));
+        assert!(short.prerelease.is_empty());
+
+        let plain = Version::parse("0.1.0+build.5").unwrap();
+        assert!(plain.prerelease.is_empty());
+        assert_eq!(plain, Version::parse("0.1.0").unwrap());
+    }
+
+    #[test]
+    fn rejects_invalid_release_tags() {
+        for invalid in [
+            "",
+            "v",
+            "1",
+            "1.2.3.4",
+            "1.2.3-",
+            "1.2.3-rc..1",
+            "1.2.3-rc_1",
+            "1.x.0",
+            "1.2.3-β",
+        ] {
+            assert!(Version::parse(invalid).is_none(), "accepted {invalid:?}");
+        }
+    }
+
+    #[test]
+    fn orders_release_versions_like_semver() {
+        let ordered = [
+            "1.0.0-alpha",
+            "1.0.0-alpha.1",
+            "1.0.0-alpha.beta",
+            "1.0.0-beta",
+            "1.0.0-beta.2",
+            "1.0.0-beta.11",
+            "1.0.0-rc.1",
+            "1.0.0",
+            "1.0.1",
+            "1.1.0",
+            "2.0.0",
+        ];
+        for pair in ordered.windows(2) {
+            let lower = Version::parse(pair[0]).unwrap();
+            let higher = Version::parse(pair[1]).unwrap();
+            assert!(
+                lower < higher,
+                "{} should be less than {}",
+                pair[0],
+                pair[1]
+            );
+            assert!(
+                higher > lower,
+                "{} should be greater than {}",
+                pair[1],
+                pair[0]
+            );
+        }
+    }
+
+    #[test]
+    fn treats_v_prefix_and_build_metadata_as_equal() {
+        let tagged = Version::parse("v1.2.3").unwrap();
+        let plain = Version::parse("1.2.3").unwrap();
+        let built = Version::parse("1.2.3+ci.42").unwrap();
+        assert_eq!(tagged, plain);
+        assert_eq!(plain, built);
+        assert!(!is_newer("v1.2.3", "1.2.3+ci.42"));
+        assert!(!is_newer("1.2.3+ci.42", "v1.2.3"));
+    }
 }

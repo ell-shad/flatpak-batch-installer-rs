@@ -1,7 +1,7 @@
 //! Background engine thread: owns the Flatpak client and runs all operations.
 //! UI state is never mutated from here; events flow back over a channel.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -34,6 +34,93 @@ impl OpKind {
             Self::Update => "Update All",
             Self::UpdateAppstream => "Refresh AppStream metadata",
             Self::AddRemote => "Add Flathub remote",
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct OperationGuard {
+    active: Mutex<Option<OpKind>>,
+}
+
+#[derive(Debug)]
+struct OperationPermit {
+    guard: Arc<OperationGuard>,
+}
+
+impl OperationGuard {
+    fn try_begin(self: &Arc<Self>, kind: OpKind) -> Option<OperationPermit> {
+        let mut active = self.active.lock().ok()?;
+        if active.is_some() {
+            return None;
+        }
+        *active = Some(kind);
+        Some(OperationPermit {
+            guard: Arc::clone(self),
+        })
+    }
+
+    fn is_active(&self) -> bool {
+        self.active
+            .lock()
+            .map(|active| active.is_some())
+            .unwrap_or(true)
+    }
+}
+
+impl Drop for OperationPermit {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.guard.active.lock() {
+            *active = None;
+        }
+    }
+}
+
+fn transaction_info(command: &WorkerCommand) -> Option<(u64, OpKind)> {
+    match command {
+        WorkerCommand::Install { op_id, .. } => Some((*op_id, OpKind::Install)),
+        WorkerCommand::Uninstall { op_id, .. } => Some((*op_id, OpKind::Uninstall)),
+        WorkerCommand::UpdateAll { op_id, .. } => Some((*op_id, OpKind::Update)),
+        _ => None,
+    }
+}
+
+fn pre_register_token(op_id: u64, tokens: &Arc<Mutex<HashMap<u64, CancelToken>>>) {
+    if let Ok(mut guard) = tokens.lock() {
+        guard.entry(op_id).or_insert_with(CancelToken::new);
+    }
+}
+
+fn take_or_create_token(op_id: u64, tokens: &Arc<Mutex<HashMap<u64, CancelToken>>>) -> CancelToken {
+    let token = tokens
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.remove(&op_id))
+        .unwrap_or_default();
+    if let Ok(mut guard) = tokens.lock() {
+        guard.insert(op_id, token.clone());
+    }
+    token
+}
+
+fn begin_transaction(
+    guard: &Arc<OperationGuard>,
+    evt_tx: &Sender<WorkerEvent>,
+    op_id: u64,
+    kind: OpKind,
+) -> Option<OperationPermit> {
+    match guard.try_begin(kind) {
+        Some(permit) => Some(permit),
+        None => {
+            let _ = evt_tx.send(WorkerEvent::OpError {
+                op_id,
+                kind,
+                message: "Another Flatpak transaction is already running.".to_owned(),
+                hint: Some(
+                    "Wait for the current operation to finish or cancel it first.".to_owned(),
+                ),
+            });
+            None
         }
     }
 }
@@ -167,16 +254,40 @@ async fn run_worker(
     cache_path: PathBuf,
 ) {
     let client = FlatpakClient::discover();
+    run_worker_with_client(client, cmd_rx, evt_tx, cache_path).await;
+}
+
+async fn run_worker_with_client(
+    client: FlatpakClient,
+    cmd_rx: Receiver<WorkerCommand>,
+    evt_tx: Sender<WorkerEvent>,
+    cache_path: PathBuf,
+) {
     let tokens: Arc<Mutex<HashMap<u64, CancelToken>>> = Arc::new(Mutex::new(HashMap::new()));
+    let guard = Arc::new(OperationGuard::default());
+    let mut pending: VecDeque<WorkerCommand> = VecDeque::new();
     loop {
         loop {
             match cmd_rx.try_recv() {
                 Ok(command) => {
-                    dispatch(command, &client, &evt_tx, &cache_path, &tokens);
+                    if let Some((op_id, _)) = transaction_info(&command)
+                        && (guard.is_active() || !pending.is_empty())
+                    {
+                        pre_register_token(op_id, &tokens);
+                        pending.push_back(command);
+                    } else {
+                        dispatch(command, &client, &evt_tx, &cache_path, &tokens, &guard);
+                    }
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return,
             }
+        }
+        while !guard.is_active() {
+            let Some(command) = pending.pop_front() else {
+                break;
+            };
+            dispatch(command, &client, &evt_tx, &cache_path, &tokens, &guard);
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -188,6 +299,7 @@ fn dispatch(
     evt_tx: &Sender<WorkerEvent>,
     cache_path: &Path,
     tokens: &Arc<Mutex<HashMap<u64, CancelToken>>>,
+    guard: &Arc<OperationGuard>,
 ) {
     match command {
         WorkerCommand::Cancel { op_id } => {
@@ -258,14 +370,15 @@ fn dispatch(
             installation,
             ids,
         } => {
+            let Some(permit) = begin_transaction(guard, evt_tx, op_id, OpKind::Install) else {
+                return;
+            };
             let client = client.clone();
             let tx = evt_tx.clone();
-            let token = CancelToken::new();
-            if let Ok(mut guard) = tokens.lock() {
-                guard.insert(op_id, token.clone());
-            }
+            let token = take_or_create_token(op_id, tokens);
             let tokens = tokens.clone();
             tokio::spawn(async move {
+                let _permit = permit;
                 let (line_tx, mut line_rx) = tokio::sync::mpsc::channel::<EngineEvent>(256);
                 let forward_tx = tx.clone();
                 let forward = tokio::spawn(async move {
@@ -308,14 +421,15 @@ fn dispatch(
             installation,
             ids,
         } => {
+            let Some(permit) = begin_transaction(guard, evt_tx, op_id, OpKind::Uninstall) else {
+                return;
+            };
             let client = client.clone();
             let tx = evt_tx.clone();
-            let token = CancelToken::new();
-            if let Ok(mut guard) = tokens.lock() {
-                guard.insert(op_id, token.clone());
-            }
+            let token = take_or_create_token(op_id, tokens);
             let tokens = tokens.clone();
             tokio::spawn(async move {
+                let _permit = permit;
                 let (line_tx, mut line_rx) = tokio::sync::mpsc::channel::<EngineEvent>(256);
                 let forward_tx = tx.clone();
                 let forward = tokio::spawn(async move {
@@ -357,14 +471,15 @@ fn dispatch(
             op_id,
             installation,
         } => {
+            let Some(permit) = begin_transaction(guard, evt_tx, op_id, OpKind::Update) else {
+                return;
+            };
             let client = client.clone();
             let tx = evt_tx.clone();
-            let token = CancelToken::new();
-            if let Ok(mut guard) = tokens.lock() {
-                guard.insert(op_id, token.clone());
-            }
+            let token = take_or_create_token(op_id, tokens);
             let tokens = tokens.clone();
             tokio::spawn(async move {
+                let _permit = permit;
                 let (line_tx, mut line_rx) = tokio::sync::mpsc::channel::<EngineEvent>(256);
                 let forward_tx = tx.clone();
                 let forward = tokio::spawn(async move {
@@ -495,9 +610,12 @@ fn check_latest_release() -> Result<Option<UpdateInfo>, String> {
         .body_mut()
         .read_to_string()
         .map_err(|error| error.to_string())?;
+    parse_latest_release(&text, env!("CARGO_PKG_VERSION"))
+}
+
+fn parse_latest_release(text: &str, current: &str) -> Result<Option<UpdateInfo>, String> {
     let value: serde_json::Value =
-        serde_json::from_str(&text).map_err(|error| format!("invalid release data: {error}"))?;
-    let current = env!("CARGO_PKG_VERSION");
+        serde_json::from_str(text).map_err(|error| format!("invalid release data: {error}"))?;
     let Some(tag) = value.get("tag_name").and_then(|v| v.as_str()) else {
         return Ok(None);
     };
@@ -517,4 +635,219 @@ fn check_latest_release() -> Result<Option<UpdateInfo>, String> {
         url,
         newer: is_newer(tag, current),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn operation_guard_blocks_second_transaction_until_first_finishes() {
+        for first in [OpKind::Install, OpKind::Uninstall, OpKind::Update] {
+            for second in [OpKind::Install, OpKind::Uninstall, OpKind::Update] {
+                let guard = Arc::new(OperationGuard::default());
+                let permit = guard.try_begin(first).unwrap();
+                assert!(guard.is_active());
+                assert!(guard.try_begin(second).is_none());
+                drop(permit);
+                assert!(!guard.is_active());
+                let next = guard.try_begin(second).unwrap();
+                assert!(guard.is_active());
+                drop(next);
+            }
+        }
+    }
+
+    #[test]
+    fn parses_latest_release_json_and_compares_versions() {
+        let release = r#"{
+            "tag_name": "v1.2.0",
+            "html_url": "https://github.com/ell-shad/flatpak-batch-installer-rs/releases/tag/v1.2.0"
+        }"#;
+        let info = parse_latest_release(release, "1.1.9").unwrap().unwrap();
+        assert_eq!(info.latest, "1.2.0");
+        assert_eq!(info.current, "1.1.9");
+        assert!(info.newer);
+        assert_eq!(
+            info.url,
+            "https://github.com/ell-shad/flatpak-batch-installer-rs/releases/tag/v1.2.0"
+        );
+
+        let prerelease = r#"{"tag_name": "1.3.0-rc.2"}"#;
+        let info = parse_latest_release(prerelease, "1.3.0-rc.1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(info.latest, "1.3.0-rc.2");
+        assert!(info.newer);
+        assert_eq!(info.url, format!("{RELEASES_TAG_PREFIX}1.3.0-rc.2"));
+
+        let same = r#"{"tag_name": "v1.2.0"}"#;
+        assert!(!parse_latest_release(same, "1.2.0").unwrap().unwrap().newer);
+        let older = r#"{"tag_name": "v1.0.0-rc.2"}"#;
+        assert!(!parse_latest_release(older, "1.0.0").unwrap().unwrap().newer);
+    }
+
+    #[test]
+    fn rejects_missing_or_invalid_release_tags() {
+        let no_tag = r#"{"name": "release without tag"}"#;
+        assert!(parse_latest_release(no_tag, "0.1.0").unwrap().is_none());
+        let bad_tag = r#"{"tag_name": "nightly"}"#;
+        assert!(parse_latest_release(bad_tag, "0.1.0").unwrap().is_none());
+        let bad_json = "not json";
+        assert!(parse_latest_release(bad_json, "0.1.0").is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn worker_queues_transactions_until_active_install_finishes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "fbi-worker-guard-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("flatpak.log");
+        let gate = dir.join("release-first");
+        let script = format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"START $*\" >> '{}'\n\
+             case \" $* \" in\n\
+               *\" install \"*)\n\
+                 i=0\n\
+                 while [ ! -f '{}' ] && [ \"$i\" -lt 100 ]; do\n\
+                   sleep 0.05\n\
+                   i=$((i + 1))\n\
+                 done\n\
+                 ;;\n\
+             esac\n\
+             printf '%s\\n' \"ran $*\"\n\
+             printf '%s\\n' \"END $*\" >> '{}'\n",
+            log.display(),
+            gate.display(),
+            log.display()
+        );
+        let exe = dir.join("flatpak");
+        std::fs::write(&exe, script).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+        let (evt_tx, evt_rx) = std::sync::mpsc::channel();
+        let cache_path = dir.join("catalog.json");
+        let client = FlatpakClient::with_exe(exe);
+        let worker = tokio::spawn(run_worker_with_client(client, cmd_rx, evt_tx, cache_path));
+
+        let first_id = AppId::parse("org.example.First").unwrap();
+        cmd_tx
+            .send(WorkerCommand::Install {
+                op_id: 1,
+                installation: Installation::User,
+                ids: vec![first_id],
+            })
+            .unwrap();
+
+        let mut started = String::new();
+        for _ in 0..150 {
+            started = std::fs::read_to_string(&log).unwrap_or_default();
+            if started.contains("START ") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            started.contains(" install "),
+            "first install did not start: {started:?}"
+        );
+
+        let second_id = AppId::parse("org.example.Second").unwrap();
+        cmd_tx
+            .send(WorkerCommand::Uninstall {
+                op_id: 2,
+                installation: Installation::User,
+                ids: vec![second_id],
+            })
+            .unwrap();
+        cmd_tx
+            .send(WorkerCommand::UpdateAll {
+                op_id: 3,
+                installation: Installation::User,
+            })
+            .unwrap();
+        let third_id = AppId::parse("org.example.Third").unwrap();
+        cmd_tx
+            .send(WorkerCommand::Install {
+                op_id: 4,
+                installation: Installation::User,
+                ids: vec![third_id],
+            })
+            .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let blocked = std::fs::read_to_string(&log).unwrap_or_default();
+        let starts: Vec<_> = blocked
+            .lines()
+            .filter(|line| line.starts_with("START "))
+            .collect();
+        assert_eq!(
+            starts.len(),
+            1,
+            "second transaction started early: {starts:?}"
+        );
+        assert!(starts[0].contains(" install "));
+        assert!(!blocked.contains("uninstall"));
+        assert!(!blocked.contains(" update "));
+        assert!(!blocked.contains("org.example.Second"));
+        assert!(!blocked.contains("org.example.Third"));
+
+        std::fs::write(&gate, "go").unwrap();
+        let mut finished = Vec::new();
+        while finished.len() < 4 {
+            let event = evt_rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap_or_else(|error| panic!("missing worker event: {error}"));
+            match event {
+                WorkerEvent::OpFinished {
+                    op_id,
+                    kind,
+                    exit_code,
+                    ..
+                } => {
+                    assert_eq!(exit_code, 0);
+                    finished.push((op_id, kind));
+                }
+                WorkerEvent::OpError { message, .. } => panic!("worker error: {message}"),
+                _ => {}
+            }
+        }
+        assert_eq!(
+            finished,
+            vec![
+                (1, OpKind::Install),
+                (2, OpKind::Uninstall),
+                (3, OpKind::Update),
+                (4, OpKind::Install),
+            ]
+        );
+        let completed = std::fs::read_to_string(&log).unwrap_or_default();
+        let starts: Vec<_> = completed
+            .lines()
+            .filter(|line| line.starts_with("START "))
+            .collect();
+        assert_eq!(
+            starts.len(),
+            4,
+            "not all queued transactions ran: {starts:?}"
+        );
+        assert!(starts[1].contains(" uninstall "));
+        assert!(starts[2].contains(" update "));
+        assert!(starts[3].contains(" install "));
+
+        drop(cmd_tx);
+        worker.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
