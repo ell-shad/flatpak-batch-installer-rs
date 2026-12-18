@@ -26,6 +26,13 @@ allow = [
 ]
 confidence-threshold = 0.93
 
+[[licenses.exceptions]]
+# epaint_default_fonts bundles egui's default UI fonts (Ubuntu-Light, Noto Emoji,
+# emoji-icon-font), so its license expression is
+# "(MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0".
+crate = "epaint_default_fonts"
+allow = ["OFL-1.1", "Ubuntu-font-1.0"]
+
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
