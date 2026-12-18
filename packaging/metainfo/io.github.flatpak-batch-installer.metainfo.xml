@@ -23,7 +23,7 @@
   <launchable type="desktop-id">io.github.flatpak-batch-installer.desktop</launchable>
   <url type="homepage">https://github.com/ell-shad/flatpak-batch-installer</url>
   <url type="bugtracker">https://github.com/ell-shad/flatpak-batch-installer/issues</url>
-  <developer>
+  <developer id="io.github.ell-shad">
     <name>Flatpak Batch Installer contributors</name>
   </developer>
   <content_rating type="oars-1.1" />
