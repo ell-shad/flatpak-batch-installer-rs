@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fbi_core::{AppId, FlatpakError};
+use nix::errno::Errno;
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -171,9 +172,27 @@ fn command_for(spec: &CommandSpec) -> Command {
     command
 }
 
+fn spawn_command(spec: &CommandSpec) -> Result<Child, FlatpakError> {
+    const MAX_BUSY_RETRIES: u32 = 20;
+    let mut retries = 0;
+    loop {
+        match command_for(spec).spawn() {
+            Ok(child) => return Ok(child),
+            Err(error)
+                if error.raw_os_error() == Some(Errno::ETXTBSY as i32)
+                    && retries < MAX_BUSY_RETRIES =>
+            {
+                retries += 1;
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => return Err(map_spawn_error(error)),
+        }
+    }
+}
+
 /// Run a bounded read operation and capture stdout/stderr.
 pub async fn run_capture(spec: CommandSpec, timeout: Duration) -> Result<Captured, FlatpakError> {
-    let child = command_for(&spec).spawn().map_err(map_spawn_error)?;
+    let child = spawn_command(&spec)?;
     let output = tokio::time::timeout(timeout, child.wait_with_output())
         .await
         .map_err(|_| FlatpakError::Timeout {
@@ -248,7 +267,7 @@ pub async fn run_streaming(
     timeout: Option<Duration>,
     grace: Duration,
 ) -> Result<StreamOutcome, FlatpakError> {
-    let mut child = command_for(&spec).spawn().map_err(map_spawn_error)?;
+    let mut child = spawn_command(&spec)?;
     let pid = child.id();
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
