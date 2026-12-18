@@ -1,0 +1,58 @@
+//! Typed application and Flatpak errors.
+
+use crate::scope::Scope;
+
+/// Typed error for catalog, process and operation failures.
+#[derive(Debug, thiserror::Error)]
+pub enum FlatpakError {
+    #[error("flatpak executable not found. Install Flatpak first.")]
+    FlatpakMissing,
+    #[error("remote '{remote}' not found for scope '{scope}'")]
+    RemoteMissing { scope: Scope, remote: String },
+    #[error("remote '{remote}' found in multiple installations; choose an explicit scope")]
+    AmbiguousInstallation { remote: String },
+    #[error("network error: {0}")]
+    Network(String),
+    #[error("permission denied: {0}")]
+    PermissionDenied(String),
+    #[error("not enough disk space: {0}")]
+    DiskFull(String),
+    #[error("invalid ref: {0}")]
+    InvalidRef(String),
+    #[error("operation cancelled")]
+    Cancelled,
+    #[error("operation timed out after {seconds} seconds")]
+    Timeout { seconds: u64 },
+    #[error("parse error: {0}")]
+    Parse(String),
+    #[error("io error: {0}")]
+    Io(String),
+    #[error("flatpak failed: {0}")]
+    Other(String),
+}
+
+impl FlatpakError {
+    /// Actionable user hint for this error.
+    pub fn hint(&self) -> Option<String> {
+        match self {
+            Self::RemoteMissing { scope, remote } => {
+                let scope_flag = if *scope == Scope::User { "--user " } else { "" };
+                Some(format!(
+                    "Add the remote with:\n  flatpak {scope_flag}remote-add --if-not-exists \
+                     {remote} https://dl.flathub.org/repo/flathub.flatpakrepo\n\
+                     Then refresh metadata:\n  flatpak {scope_flag}update --appstream {remote}"
+                ))
+            }
+            Self::AmbiguousInstallation { .. } => {
+                Some("Pick an explicit scope (User or System) and try again.".to_owned())
+            }
+            Self::PermissionDenied(_) => {
+                Some("Switch scope to User to avoid needing root.".to_owned())
+            }
+            Self::FlatpakMissing => {
+                Some("Install the flatpak package from your distribution.".to_owned())
+            }
+            _ => None,
+        }
+    }
+}

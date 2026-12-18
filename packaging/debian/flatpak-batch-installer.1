@@ -1,0 +1,52 @@
+.TH FLATPAK-BATCH-INSTALLER 1 "December 2026" "flatpak-batch-installer @VERSION@" "User Commands"
+.SH NAME
+flatpak-batch-installer \- browse the Flathub catalog, select many apps and install them at once
+.SH SYNOPSIS
+.B flatpak-batch-installer
+.SH DESCRIPTION
+.B flatpak-batch-installer
+is a graphical application. It loads the Flathub catalog, lets you search
+and filter it, select multiple applications, review a pre-install preflight
+report, and install all selected apps in a single
+.BR flatpak (1)
+command.
+.PP
+Before installation the app checks that Flatpak is present, the remote is
+configured, each app exists in the remote, shows download and installed
+sizes, runtime, end-of-life state, permission warnings and disk space.
+.PP
+Every Flatpak invocation carries an explicit scope flag. Output streams live
+into the log. A running install, uninstall or update can be cancelled; the
+child process group receives SIGTERM, then SIGKILL after five seconds.
+Uninstall keeps app data and never passes
+.BR \-\-delete\-data .
+.PP
+The program has no command-line options; it always opens the GUI.
+.SH ENVIRONMENT
+.TP
+.B FBI_FLATPAK_BIN
+Path to the
+.B flatpak
+executable (default: found on PATH).
+.TP
+.B RUST_LOG
+Log filter for the log file in
+.IR $XDG_STATE_HOME/fbi/logs/ .
+.SH FILES
+.TP
+.I $XDG_CONFIG_HOME/fbi/settings.json
+Theme and installation scope preference.
+.TP
+.I $XDG_CACHE_HOME/fbi/catalog.json
+Versioned catalog cache.
+.TP
+.I $XDG_STATE_HOME/fbi/logs/
+Daily rotated logs, seven days kept.
+.TP
+.I $XDG_STATE_HOME/fbi/crashes/
+Crash reports written by the panic hook.
+.SH SEE ALSO
+.BR flatpak (1),
+.BR flatpak-install (1)
+.SH LICENSE
+GPL-3.0-or-later.

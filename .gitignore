@@ -1,0 +1,23 @@
+# Rust build output
+/target/
+
+# Local user artifacts
+selected-apps.txt
+
+# Packaging artifacts
+*.AppImage
+*.deb
+*.rpm
+*.tar.xz
+packaging/build/
+squashfs-root/
+appimage-build/
+deb-build/
+
+# Editors / OS
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db

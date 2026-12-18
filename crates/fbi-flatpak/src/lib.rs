@@ -1,0 +1,23 @@
+//! The only crate that spawns Flatpak processes.
+
+#![forbid(unsafe_code)]
+
+pub mod client;
+pub mod errors;
+pub mod parser;
+pub mod preflight;
+pub mod process;
+pub mod remote_info;
+
+pub use client::{
+    FlatpakClient, MAX_BATCH, catalog_args, install_args, installed_args, uninstall_args,
+    update_appstream_args, update_args,
+};
+pub use errors::{classify_flatpak_error, is_missing_ref, is_unknown_option};
+pub use parser::{parse_catalog, parse_installed};
+pub use preflight::run_preflight;
+pub use process::{
+    CancelToken, Captured, CommandSpec, EngineEvent, OutputStream, RefState, StreamOutcome,
+    run_capture, run_streaming,
+};
+pub use remote_info::{parse_remote_info, parse_size};

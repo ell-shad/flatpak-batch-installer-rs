@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Flatpak Batch Installer
+GenericName=Flatpak batch installer
+Comment=Browse the Flathub catalog, select many apps, install them with one Flatpak command
+Exec=flatpak-batch-installer
+Icon=io.github.flatpak-batch-installer
+Terminal=false
+Categories=System;PackageManager;
+Keywords=flatpak;flathub;install;package;software;catalog;batch;
+StartupNotify=true

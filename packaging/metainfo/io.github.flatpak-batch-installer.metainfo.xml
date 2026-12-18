@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- AppStream metadata: used by GNOME Software / KDE Discover and by
+     native (.deb/.rpm) and Flatpak packagers. Replace the placeholder
+     id/url values with the real ones after publishing. -->
+<component type="desktop-application">
+  <id>io.github.flatpak-batch-installer</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <name>Flatpak Batch Installer</name>
+  <summary>Select many Flathub apps and install them with one command</summary>
+  <description>
+    <p>
+      Flatpak Batch Installer loads the Flathub application catalog,
+      lets you search it, tick multiple applications, and installs all
+      selected apps in a single Flatpak operation.
+    </p>
+    <p>
+      It is especially useful after a fresh Linux installation or when
+      setting up several machines the same way: save the selected app
+      list to a file once, restore it anywhere.
+    </p>
+  </description>
+  <launchable type="desktop-id">io.github.flatpak-batch-installer.desktop</launchable>
+  <url type="homepage">https://github.com/ell-shad/flatpak-batch-installer</url>
+  <url type="bugtracker">https://github.com/ell-shad/flatpak-batch-installer/issues</url>
+  <developer>
+    <name>Flatpak Batch Installer contributors</name>
+  </developer>
+  <content_rating type="oars-1.1" />
+  <releases>
+    <release version="0.6.1" date="2026-10-09">
+      <description>
+        <p>Working AppImage contents; new .deb package for Debian family.</p>
+      </description>
+    </release>
+    <release version="0.6.0" date="2026-10-09">
+      <description>
+        <p>Keyboard shortcuts; license is now GNU GPLv3 or later.</p>
+      </description>
+    </release>
+    <release version="0.5.0" date="2026-10-09">
+      <description>
+        <p>Modern Bootstrap-style themes with built-in fallback.</p>
+      </description>
+    </release>
+    <release version="0.4.0" date="2026-10-09">
+      <description>
+        <p>Renamed to Flatpak Batch Installer; UI polish without new dependencies.</p>
+      </description>
+    </release>
+    <release version="0.3.0" date="2026-10-09">
+      <description>
+        <p>Help and About dialogs, app icon and artwork, desktop integration files, AppImage/Flatpak/pip packaging.</p>
+      </description>
+    </release>
+    <release version="0.2.0" date="2026-10-07">
+      <description>
+        <p>Package layout, pagination, dark mode, installed detection, scope switch, save/load selections, CLI mode.</p>
+      </description>
+    </release>
+  </releases>
+  <requires>
+    <display_length compare="ge">360</display_length>
+  </requires>
+</component>
