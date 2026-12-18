@@ -18,7 +18,7 @@ use fbi_core::{
 use fbi_flatpak::OutputStream;
 use serde::{Deserialize, Serialize};
 
-use crate::ops::{OpKind, WorkerCommand, WorkerEvent, spawn_worker};
+use crate::ops::{OpKind, UpdateInfo, WorkerCommand, WorkerEvent, spawn_worker};
 
 const MAX_LOG_LINES: usize = 5000;
 
@@ -47,10 +47,16 @@ impl ThemePref {
     }
 }
 
+fn default_check_updates() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Settings {
     theme: ThemePref,
     scope: Scope,
+    #[serde(default = "default_check_updates")]
+    check_updates: bool,
 }
 
 impl Default for Settings {
@@ -58,6 +64,7 @@ impl Default for Settings {
         Self {
             theme: ThemePref::System,
             scope: Scope::User,
+            check_updates: true,
         }
     }
 }
@@ -160,6 +167,9 @@ pub struct FbiApp {
     show_help: bool,
     show_shortcuts: bool,
     show_options: bool,
+    update_checking: bool,
+    update_available: Option<UpdateInfo>,
+    update_status: Option<String>,
 }
 
 impl FbiApp {
@@ -179,6 +189,10 @@ impl FbiApp {
         let _ = cmd_tx.send(WorkerCommand::LoadAllInstalled);
         let installation = Installation::from_scope(settings.scope);
         let _ = cmd_tx.send(WorkerCommand::RefreshCatalog { installation });
+        let check_updates = settings.check_updates;
+        if check_updates {
+            let _ = cmd_tx.send(WorkerCommand::CheckUpdate);
+        }
         Self {
             paths,
             settings,
@@ -211,11 +225,27 @@ impl FbiApp {
             show_help: false,
             show_shortcuts: false,
             show_options: false,
+            update_checking: check_updates,
+            update_available: None,
+            update_status: if check_updates {
+                Some("Checking for updates...".to_owned())
+            } else {
+                None
+            },
         }
     }
 
     fn installation(&self) -> Installation {
         Installation::from_scope(self.settings.scope)
+    }
+
+    fn check_updates_now(&mut self) {
+        if self.update_checking {
+            return;
+        }
+        self.update_checking = true;
+        self.update_status = Some("Checking for updates...".to_owned());
+        let _ = self.cmd_tx.send(WorkerCommand::CheckUpdate);
     }
 
     fn save_settings(&self) {
@@ -656,6 +686,35 @@ impl FbiApp {
             WorkerEvent::Status { message } => {
                 self.status_message = message;
             }
+            WorkerEvent::UpdateChecked { result } => {
+                self.update_checking = false;
+                match result {
+                    Ok(Some(info)) => {
+                        if info.newer {
+                            self.status_message = format!(
+                                "Update available: v{} (this is v{}).",
+                                info.latest, info.current
+                            );
+                            self.update_status = Some(format!(
+                                "Update available: v{} (this is v{}).",
+                                info.latest, info.current
+                            ));
+                            self.update_available = Some(info);
+                        } else {
+                            let message = format!("You are up to date (v{}).", info.current);
+                            self.status_message = message.clone();
+                            self.update_status = Some(message);
+                            self.update_available = None;
+                        }
+                    }
+                    Ok(None) => {
+                        self.update_status = Some("No published releases found yet.".to_owned());
+                    }
+                    Err(message) => {
+                        self.update_status = Some(format!("Update check failed: {message}"));
+                    }
+                }
+            }
         }
     }
 
@@ -972,6 +1031,52 @@ impl FbiApp {
 
     fn central(&mut self, ui: &mut egui::Ui, visible: &[usize], installed_ids: &HashSet<AppId>) {
         egui::CentralPanel::default().show(ui, |ui| {
+            if let Some(info) = self.update_available.clone() {
+                let mut open_url = false;
+                let mut copy_url = false;
+                let mut dismiss = false;
+                egui::Frame::new()
+                    .fill(egui::Color32::from_rgb(24, 68, 120))
+                    .inner_margin(8.0)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Update available: v{} (you have v{}).",
+                                    info.latest, info.current
+                                ))
+                                .color(egui::Color32::WHITE)
+                                .strong(),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.button("Dismiss").clicked() {
+                                        dismiss = true;
+                                    }
+                                    if ui.button("Copy link").clicked() {
+                                        copy_url = true;
+                                    }
+                                    if ui.button("Open release page").clicked() {
+                                        open_url = true;
+                                    }
+                                },
+                            );
+                        });
+                    });
+                if open_url && open::that(&info.url).is_err() {
+                    copy_url = true;
+                    self.status_message =
+                        "Could not open a browser. The release link was copied.".to_owned();
+                }
+                if copy_url {
+                    ui.ctx().copy_text(info.url.clone());
+                }
+                if dismiss {
+                    self.update_available = None;
+                }
+                ui.add_space(6.0);
+            }
             if let Some(error) = self.error.clone() {
                 egui::Frame::new()
                     .fill(egui::Color32::from_rgb(90, 30, 30))
@@ -1660,7 +1765,12 @@ impl FbiApp {
                     ui.label("• Logs: $XDG_STATE_HOME/fbi/logs/fbi.log (7 days retained).");
                     ui.label("• Crash reports: $XDG_STATE_HOME/fbi/crashes/.");
                     ui.separator();
-                    ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
+                    ui.label(format!(
+                        "Version {} ({})",
+                        env!("CARGO_PKG_VERSION"),
+                        env!("FBI_GIT_HASH")
+                    ));
+                    ui.label("The app can check GitHub for a newer release on startup or from Options.");
                 });
             });
         self.show_help = open;
@@ -1706,6 +1816,8 @@ impl FbiApp {
             return;
         }
         let mut open = true;
+        let mut want_check = false;
+        let mut open_url: Option<String> = None;
         egui::Window::new("Options")
             .open(&mut open)
             .resizable(false)
@@ -1748,6 +1860,45 @@ impl FbiApp {
                     }
                 });
                 ui.separator();
+                ui.strong("App updates");
+                ui.label(format!(
+                    "Current version: {} ({})",
+                    env!("CARGO_PKG_VERSION"),
+                    env!("FBI_GIT_HASH")
+                ));
+                let previous_check = self.settings.check_updates;
+                ui.checkbox(
+                    &mut self.settings.check_updates,
+                    "Check for app updates on startup",
+                );
+                if self.settings.check_updates != previous_check {
+                    self.save_settings();
+                }
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            !self.update_checking,
+                            egui::Button::new(if self.update_checking {
+                                "Checking..."
+                            } else {
+                                "Check now"
+                            }),
+                        )
+                        .clicked()
+                    {
+                        want_check = true;
+                    }
+                    if self.update_available.is_some() && ui.button("Open release page").clicked() {
+                        open_url = self.update_available.as_ref().map(|info| info.url.clone());
+                    }
+                    if self.update_checking {
+                        ui.spinner();
+                    }
+                });
+                if let Some(status) = &self.update_status {
+                    ui.label(status);
+                }
+                ui.separator();
                 ui.strong("Data locations");
                 ui.label(format!("Config: {}", self.paths.config_dir.display()));
                 ui.label(format!("Cache: {}", self.paths.cache_dir.display()));
@@ -1757,6 +1908,15 @@ impl FbiApp {
                 ));
             });
         self.show_options = open;
+        if let Some(url) = open_url
+            && open::that(&url).is_err()
+        {
+            self.status_message =
+                "Could not open a browser. Use Copy link in the update banner.".to_owned();
+        }
+        if want_check {
+            self.check_updates_now();
+        }
     }
 }
 

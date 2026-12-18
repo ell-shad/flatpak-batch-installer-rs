@@ -7,7 +7,10 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use fbi_core::{AppEntry, AppId, Installation, InstalledRef, PreflightReport, save_cache};
+use fbi_core::version::Version;
+use fbi_core::{
+    AppEntry, AppId, Installation, InstalledRef, PreflightReport, is_newer, save_cache,
+};
 use fbi_flatpak::{CancelToken, EngineEvent, FlatpakClient, OutputStream, run_preflight};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +74,15 @@ pub enum WorkerCommand {
     Cancel {
         op_id: u64,
     },
+    CheckUpdate,
+}
+
+#[derive(Debug, Clone)]
+pub struct UpdateInfo {
+    pub current: String,
+    pub latest: String,
+    pub url: String,
+    pub newer: bool,
 }
 
 #[derive(Debug)]
@@ -112,6 +124,9 @@ pub enum WorkerEvent {
     RemoteAdded,
     Status {
         message: String,
+    },
+    UpdateChecked {
+        result: Result<Option<UpdateInfo>, String>,
     },
 }
 
@@ -181,6 +196,16 @@ fn dispatch(
             {
                 token.cancel();
             }
+        }
+        WorkerCommand::CheckUpdate => {
+            let tx = evt_tx.clone();
+            tokio::spawn(async move {
+                let result = match tokio::task::spawn_blocking(check_latest_release).await {
+                    Ok(result) => result,
+                    Err(error) => Err(error.to_string()),
+                };
+                let _ = tx.send(WorkerEvent::UpdateChecked { result });
+            });
         }
         WorkerCommand::RefreshCatalog { installation } => {
             let client = client.clone();
@@ -438,4 +463,58 @@ fn dispatch(
             });
         }
     }
+}
+
+const RELEASES_API: &str =
+    "https://api.github.com/repos/ell-shad/flatpak-batch-installer-rs/releases/latest";
+const RELEASES_URL_PREFIX: &str =
+    "https://github.com/ell-shad/flatpak-batch-installer-rs/releases/";
+const RELEASES_TAG_PREFIX: &str =
+    "https://github.com/ell-shad/flatpak-batch-installer-rs/releases/tag/";
+
+fn check_latest_release() -> Result<Option<UpdateInfo>, String> {
+    let config = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(10)))
+        .user_agent(format!(
+            "flatpak-batch-installer/{}",
+            env!("CARGO_PKG_VERSION")
+        ))
+        .build();
+    let agent = config.new_agent();
+    let mut response = match agent
+        .get(RELEASES_API)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .call()
+    {
+        Ok(response) => response,
+        Err(ureq::Error::StatusCode(404)) => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+    let text = response
+        .body_mut()
+        .read_to_string()
+        .map_err(|error| error.to_string())?;
+    let value: serde_json::Value =
+        serde_json::from_str(&text).map_err(|error| format!("invalid release data: {error}"))?;
+    let current = env!("CARGO_PKG_VERSION");
+    let Some(tag) = value.get("tag_name").and_then(|v| v.as_str()) else {
+        return Ok(None);
+    };
+    if Version::parse(tag).is_none() {
+        return Ok(None);
+    }
+    let latest = tag.trim_start_matches(['v', 'V']).to_owned();
+    let html_url = value.get("html_url").and_then(|v| v.as_str()).unwrap_or("");
+    let url = if html_url.starts_with(RELEASES_URL_PREFIX) {
+        html_url.to_owned()
+    } else {
+        format!("{RELEASES_TAG_PREFIX}{tag}")
+    };
+    Ok(Some(UpdateInfo {
+        current: current.to_owned(),
+        latest,
+        url,
+        newer: is_newer(tag, current),
+    }))
 }

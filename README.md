@@ -60,6 +60,29 @@ development).
 | Crash reports | `$XDG_STATE_HOME/fbi/crashes/` |
 | Settings | `$XDG_CONFIG_HOME/fbi/settings.json` |
 
+## Update checks
+
+On startup (and from **Options -> Check now**) the app asks the GitHub releases
+API for the latest release of this repository. If a newer version exists, a
+banner shows the version and a button to open the release page or copy its
+link. The check is read-only: it never downloads or installs files. Disable it
+in Options.
+
+## Packaging
+
+Prebuilt packages are planned as `.deb`, AppImage and `.tar.xz` (desktop entry,
+AppStream metainfo, icon and man page included). Build scripts:
+
+```bash
+cargo build --release --locked
+bash packaging/debian/build-deb.sh
+bash packaging/appimage/build-appimage.sh
+bash packaging/tarball/build-tarball.sh
+```
+
+The release workflow builds x86_64 and aarch64 artifacts on version tags and
+publishes SHA-256 checksums. `.rpm` and Arch packages follow after 1.0.
+
 ## Keyboard shortcuts
 
 Space (toggle detail app), Ctrl+A/Ctrl+D (select visible / deselect all),

@@ -14,6 +14,7 @@ pub mod preflight;
 pub mod remote;
 pub mod scope;
 pub mod selection;
+pub mod version;
 
 pub use app_id::{AppId, AppIdError};
 pub use cache::{CACHE_TTL_SECS, CachedCatalog, load_cache, save_cache};
@@ -25,3 +26,4 @@ pub use preflight::{
 };
 pub use remote::{RemoteName, RemoteNameError};
 pub use scope::{Installation, Scope};
+pub use version::{Version, is_newer};
