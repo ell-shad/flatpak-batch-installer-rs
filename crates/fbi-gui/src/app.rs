@@ -805,12 +805,13 @@ impl FbiApp {
                 self.category_filter = None;
             }
         }
-        if space && ctx.memory(|m| m.focused().is_none()) && self.tab == Tab::Catalog {
-            if let Some(app_id) = self.detail_app.clone() {
-                if !self.selection.remove(&app_id) {
-                    self.selection.insert(app_id);
-                }
-            }
+        if space
+            && ctx.memory(|m| m.focused().is_none())
+            && self.tab == Tab::Catalog
+            && let Some(app_id) = self.detail_app.clone()
+            && !self.selection.remove(&app_id)
+        {
+            self.selection.insert(app_id);
         }
     }
 
