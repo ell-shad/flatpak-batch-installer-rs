@@ -13,6 +13,14 @@
 - `SECURITY.md` threat model notes.
 - Desktop entry, AppStream metainfo, icon and GUI-only man page.
 
+### Fixed
+
+- GUI text rendered as empty boxes on Linux: egui 0.38 no longer bundles its
+  fonts by default and `eframe` is built here with `default-features = false`,
+  so `FontDefinitions::default()` came up empty. Enable `default_fonts` (plus
+  `monochrome_emoji_fonts` for the warning glyph used by permission-risk
+  chips) and refresh `Cargo.lock` so `--locked` builds pass.
+
 ## 0.1.0
 
 - Initial Rust rewrite scaffold: `fbi-core`, `fbi-flatpak`, `fbi-gui`,
