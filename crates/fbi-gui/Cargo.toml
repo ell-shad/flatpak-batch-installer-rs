@@ -14,8 +14,8 @@ directories = "6"
 eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
 egui = { version = "0.38", features = ["monochrome_emoji_fonts"] }
 egui_extras = "0.38"
-fbi-core = { path = "../fbi-core", version = "0.1.0" }
-fbi-flatpak = { path = "../fbi-flatpak", version = "0.1.0" }
+fbi-core = { path = "../fbi-core", version = "1.0.0" }
+fbi-flatpak = { path = "../fbi-flatpak", version = "1.0.0" }
 rfd = "0.18"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
