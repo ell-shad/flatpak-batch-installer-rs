@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod appstream;
 pub mod client;
 pub mod errors;
 pub mod parser;
@@ -9,6 +10,7 @@ pub mod preflight;
 pub mod process;
 pub mod remote_info;
 
+pub use appstream::{AppstreamMeta, appstream_active_dir, enrich_catalog, parse_appstream};
 pub use client::{
     FlatpakClient, MAX_BATCH, catalog_args, install_args, installed_args, uninstall_args,
     update_appstream_args, update_args,

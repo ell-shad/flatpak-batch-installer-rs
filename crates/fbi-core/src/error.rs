@@ -46,9 +46,11 @@ impl FlatpakError {
             Self::AmbiguousInstallation { .. } => {
                 Some("Pick an explicit scope (User or System) and try again.".to_owned())
             }
-            Self::PermissionDenied(_) => {
-                Some("Switch scope to User to avoid needing root.".to_owned())
-            }
+            Self::PermissionDenied(_) => Some(
+                "System scope shows an administrator login dialog; approve it and try again. \
+                 User scope needs no password."
+                    .to_owned(),
+            ),
             Self::FlatpakMissing => {
                 Some("Install the flatpak package from your distribution.".to_owned())
             }

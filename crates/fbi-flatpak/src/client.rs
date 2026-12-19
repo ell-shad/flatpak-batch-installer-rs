@@ -165,7 +165,7 @@ impl FlatpakClient {
                 &self.remote,
             ));
         }
-        let rows = parse_catalog(&captured.stdout);
+        let mut rows = parse_catalog(&captured.stdout);
         if rows.is_empty() {
             let detail = captured.stderr.trim();
             let message = if detail.is_empty() {
@@ -174,6 +174,17 @@ impl FlatpakClient {
                 detail.to_owned()
             };
             return Err(FlatpakError::Other(message));
+        }
+        let mut enriched = rows.clone();
+        let installation = installation.clone();
+        let remote = self.remote.clone();
+        if let Ok(result) = tokio::task::spawn_blocking(move || {
+            crate::appstream::enrich_catalog(&mut enriched, &installation, &remote);
+            enriched
+        })
+        .await
+        {
+            rows = result;
         }
         Ok(rows)
     }
@@ -328,7 +339,9 @@ pub fn catalog_args(
     args.push(OsString::from("remote-ls"));
     args.push(OsString::from(remote.as_str()));
     args.push(OsString::from("--app"));
-    args.push(OsString::from("--columns=application,name,description"));
+    args.push(OsString::from(
+        "--columns=application,name,description,version,download-size",
+    ));
     Ok(args)
 }
 

@@ -12,10 +12,10 @@ use fbi_core::filters::{StatusFilter, categories};
 use fbi_core::preflight::Severity;
 use fbi_core::selection::{load_selection, save_selection};
 use fbi_core::{
-    Action, AppEntry, AppId, Installation, InstalledRef, PreflightReport, Scope, format_bytes,
-    load_cache,
+    Action, AppEntry, AppId, Installation, InstalledRef, PreflightReport, RemoteName, Scope,
+    format_bytes, load_cache,
 };
-use fbi_flatpak::OutputStream;
+use fbi_flatpak::{OutputStream, appstream_active_dir};
 use serde::{Deserialize, Serialize};
 
 use crate::ops::{OpKind, UpdateInfo, WorkerCommand, WorkerEvent, spawn_worker};
@@ -141,6 +141,7 @@ pub struct FbiApp {
 
     tab: Tab,
     catalog: Vec<AppEntry>,
+    appstream_dir: Option<PathBuf>,
     catalog_from_cache: bool,
     catalog_stale: bool,
     installed: Vec<InstalledRef>,
@@ -173,7 +174,8 @@ pub struct FbiApp {
 }
 
 impl FbiApp {
-    pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        egui_extras::install_image_loaders(&cc.egui_ctx);
         let paths = AppPaths::discover();
         let settings = fs::read_to_string(paths.config_dir.join("settings.json"))
             .ok()
@@ -188,6 +190,7 @@ impl FbiApp {
         let (cmd_tx, evt_rx) = spawn_worker(cache_path);
         let _ = cmd_tx.send(WorkerCommand::LoadAllInstalled);
         let installation = Installation::from_scope(settings.scope);
+        let appstream_dir = appstream_active_dir(&installation, &RemoteName::flathub());
         let _ = cmd_tx.send(WorkerCommand::RefreshCatalog { installation });
         let check_updates = settings.check_updates;
         if check_updates {
@@ -202,6 +205,7 @@ impl FbiApp {
             evt_rx,
             tab: Tab::Catalog,
             catalog,
+            appstream_dir,
             catalog_from_cache,
             catalog_stale,
             installed: Vec::new(),
@@ -239,6 +243,10 @@ impl FbiApp {
         Installation::from_scope(self.settings.scope)
     }
 
+    fn refresh_appstream_dir(&mut self) {
+        self.appstream_dir = appstream_active_dir(&self.installation(), &RemoteName::flathub());
+    }
+
     fn check_updates_now(&mut self) {
         if self.update_checking {
             return;
@@ -270,6 +278,14 @@ impl FbiApp {
                 OpKind::Install | OpKind::Uninstall | OpKind::Update | OpKind::Preflight
             )
         })
+    }
+
+    fn maintenance_busy(&self) -> bool {
+        self.transaction_busy()
+            || self
+                .active_ops
+                .values()
+                .any(|op| matches!(op.kind, OpKind::AddRemote | OpKind::UpdateAppstream))
     }
 
     fn cancellable_active(&self) -> bool {
@@ -459,13 +475,10 @@ impl FbiApp {
     }
 
     fn start_add_remote(&mut self) {
-        if self
-            .active_ops
-            .values()
-            .any(|op| op.kind == OpKind::AddRemote)
-        {
+        if self.maintenance_busy() {
             return;
         }
+        self.error = None;
         let op_id = self.next_op();
         let installation = self.installation();
         self.active_ops.insert(
@@ -483,14 +496,10 @@ impl FbiApp {
     }
 
     fn start_update_appstream(&mut self) {
-        if self.transaction_busy()
-            || self
-                .active_ops
-                .values()
-                .any(|op| op.kind == OpKind::UpdateAppstream)
-        {
+        if self.maintenance_busy() {
             return;
         }
+        self.error = None;
         let op_id = self.next_op();
         let installation = self.installation();
         self.active_ops.insert(
@@ -563,6 +572,7 @@ impl FbiApp {
                 self.catalog = apps;
                 self.catalog_from_cache = false;
                 self.catalog_stale = false;
+                self.refresh_appstream_dir();
                 self.status_message = format!("Catalog loaded: {} apps.", self.catalog.len());
             }
             WorkerEvent::CatalogFailed { message, hint } => {
@@ -638,6 +648,10 @@ impl FbiApp {
                     self.error = Some(format!("{} timed out.", kind.label()));
                 } else if exit_code == 0 {
                     self.append_log(format!("── {} finished ──", kind.label()));
+                    self.error = None;
+                    if kind == OpKind::UpdateAppstream {
+                        self.refresh_appstream_dir();
+                    }
                     self.status_message =
                         format!("{} finished successfully{}.", kind.label(), scope_suffix);
                 } else {
@@ -668,6 +682,8 @@ impl FbiApp {
                 self.error = Some(format!("{}: {full}", kind.label()));
             }
             WorkerEvent::RemoteAdded => {
+                self.error = None;
+                self.refresh_appstream_dir();
                 self.status_message = "Flathub remote added. Refreshing...".to_owned();
                 self.refresh_installed();
                 let op_id = self.next_op();
@@ -728,8 +744,9 @@ impl FbiApp {
                 StatusFilter::NotInstalled => !installed_ids.contains(&app.app_id),
                 StatusFilter::Selected => self.selection.contains(&app.app_id),
             })
-            .filter(|(_, app)| match &self.category_filter {
-                Some(cat) => app.category.as_deref() == Some(cat.as_str()),
+            .filter(|(_, app)| match self.category_filter.as_deref() {
+                Some("Other") => app.category.is_none(),
+                Some(cat) => app.category.as_deref() == Some(cat),
                 None => true,
             })
             .filter(|(_, app)| app.matches(&self.query))
@@ -906,15 +923,29 @@ impl FbiApp {
                 ui.radio_value(
                     &mut self.settings.scope,
                     Scope::User,
-                    "User (no root needed)",
+                    "User (no password needed)",
+                )
+                .on_hover_text(
+                    "Install for your user account. No administrator password is needed.",
                 );
                 ui.radio_value(
                     &mut self.settings.scope,
                     Scope::System,
                     "System (may ask for admin login)",
+                )
+                .on_hover_text(
+                    "Install for all users. Flatpak may open an administrator login dialog (polkit).",
+                );
+                ui.label(
+                    egui::RichText::new(
+                        "User scope needs no password. System scope uses an admin login dialog.",
+                    )
+                    .weak()
+                    .small(),
                 );
                 if self.settings.scope != previous_scope {
                     self.save_settings();
+                    self.refresh_appstream_dir();
                     self.refresh_catalog();
                     self.refresh_installed();
                 }
@@ -1010,9 +1041,10 @@ impl FbiApp {
                     }
                 });
                 ui.separator();
+                let maintenance_enabled = !self.maintenance_busy();
                 if ui
                     .add_enabled(
-                        !self.transaction_busy(),
+                        maintenance_enabled,
                         egui::Button::new("Refresh AppStream metadata"),
                     )
                     .on_hover_text("Run: flatpak update --appstream flathub")
@@ -1021,8 +1053,11 @@ impl FbiApp {
                     self.start_update_appstream();
                 }
                 if ui
-                    .button("Add Flathub remote")
-                    .on_hover_text("Run: flatpak remote-add --if-not-exists flathub ...")
+                    .add_enabled(maintenance_enabled, egui::Button::new("Add Flathub remote"))
+                    .on_hover_text(
+                        "Add Flathub for the selected scope. User scope needs no password. \
+                         System scope opens an admin login dialog.",
+                    )
                     .clicked()
                 {
                     self.start_add_remote();
@@ -1127,7 +1162,17 @@ impl FbiApp {
                     ui.label("No catalog data yet.");
                     ui.label("Check that Flatpak and the Flathub remote are configured.");
                     ui.add_space(8.0);
-                    if ui.button("Add Flathub remote").clicked() {
+                    if ui
+                        .add_enabled(
+                            !self.maintenance_busy(),
+                            egui::Button::new("Add Flathub remote"),
+                        )
+                        .on_hover_text(
+                            "Add Flathub for the selected scope. User scope needs no password. \
+                             System scope opens an admin login dialog.",
+                        )
+                        .clicked()
+                    {
                         self.start_add_remote();
                     }
                     if ui.button("Try again").clicked() {
@@ -1166,14 +1211,16 @@ impl FbiApp {
 
         let mut selection = std::mem::take(&mut self.selection);
         let mut detail = self.detail_app.take();
+        let icon_dir = self.appstream_dir.clone();
         let catalog = &self.catalog;
         TableBuilder::new(ui)
             .striped(true)
             .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
             .column(Column::exact(30.0))
-            .column(Column::initial(210.0).at_least(120.0).clip(true))
-            .column(Column::initial(230.0).at_least(140.0).clip(true))
-            .column(Column::remainder().at_least(180.0).clip(true))
+            .column(Column::initial(195.0).at_least(120.0).clip(true))
+            .column(Column::initial(90.0).at_least(70.0).clip(true))
+            .column(Column::initial(185.0).at_least(120.0).clip(true))
+            .column(Column::remainder().at_least(120.0).clip(true))
             .column(Column::exact(78.0))
             .header(22.0, |mut header| {
                 header.col(|ui| {
@@ -1181,6 +1228,9 @@ impl FbiApp {
                 });
                 header.col(|ui| {
                     ui.strong("Name");
+                });
+                header.col(|ui| {
+                    ui.strong("Category");
                 });
                 header.col(|ui| {
                     ui.strong("App ID");
@@ -1211,12 +1261,34 @@ impl FbiApp {
                         }
                     });
                     row.col(|ui| {
-                        if ui
-                            .selectable_label(detail.as_ref() == Some(&app.app_id), &app.name)
-                            .clicked()
-                        {
-                            detail = Some(app.app_id.clone());
-                        }
+                        ui.horizontal(|ui| {
+                            let mut shown = false;
+                            if let Some(icon_rel) = &app.icon
+                                && let Some(dir) = &icon_dir
+                            {
+                                let path = dir.join(icon_rel);
+                                if path.is_file() {
+                                    let uri = format!("file://{}", path.display());
+                                    ui.add(
+                                        egui::Image::new(uri)
+                                            .fit_to_exact_size(egui::vec2(18.0, 18.0)),
+                                    );
+                                    shown = true;
+                                }
+                            }
+                            if !shown {
+                                ui.add_space(18.0);
+                            }
+                            if ui
+                                .selectable_label(detail.as_ref() == Some(&app.app_id), &app.name)
+                                .clicked()
+                            {
+                                detail = Some(app.app_id.clone());
+                            }
+                        });
+                    });
+                    row.col(|ui| {
+                        ui.label(app.category.as_deref().unwrap_or("Other"));
                     });
                     row.col(|ui| {
                         ui.monospace(app.app_id.as_str());
@@ -1399,6 +1471,12 @@ impl FbiApp {
                             ))
                             .weak(),
                         );
+                        if let Some(version) = &app.version {
+                            ui.label(format!("Version: {version}"));
+                        }
+                        if let Some(size) = app.download_size {
+                            ui.label(format!("Download size: {}", format_bytes(size)));
+                        }
                         ui.label(if installed_here {
                             "Installed in this scope"
                         } else {
@@ -1762,7 +1840,10 @@ impl FbiApp {
                     ui.strong("Troubleshooting");
                     ui.label("• Missing remote: click Add Flathub remote.");
                     ui.label("• Stale categories or sizes: refresh AppStream metadata.");
-                    ui.label("• System scope may show an administrator login prompt.");
+                    ui.label("• User scope needs no administrator password.");
+                    ui.label(
+                        "• System scope shows an administrator login dialog (polkit) when needed.",
+                    );
                     ui.label("• Logs: $XDG_STATE_HOME/fbi/logs/fbi.log (7 days retained).");
                     ui.label("• Crash reports: $XDG_STATE_HOME/fbi/crashes/.");
                     ui.separator();
@@ -1841,22 +1922,38 @@ impl FbiApp {
                 ui.radio_value(&mut self.settings.scope, Scope::System, "System");
                 if self.settings.scope != previous_scope {
                     self.save_settings();
+                    self.refresh_appstream_dir();
                     self.refresh_catalog();
                     self.refresh_installed();
                 }
+                ui.label(
+                    egui::RichText::new(
+                        "User scope needs no password. System scope uses an admin login dialog.",
+                    )
+                    .weak()
+                    .small(),
+                );
                 ui.separator();
                 ui.strong("Maintenance");
                 ui.horizontal(|ui| {
+                    let maintenance_enabled = !self.maintenance_busy();
                     if ui
                         .add_enabled(
-                            !self.transaction_busy(),
+                            maintenance_enabled,
                             egui::Button::new("Refresh AppStream metadata"),
                         )
                         .clicked()
                     {
                         self.start_update_appstream();
                     }
-                    if ui.button("Add Flathub remote").clicked() {
+                    if ui
+                        .add_enabled(maintenance_enabled, egui::Button::new("Add Flathub remote"))
+                        .on_hover_text(
+                            "Add Flathub for the selected scope. User scope needs no password. \
+                             System scope opens an admin login dialog.",
+                        )
+                        .clicked()
+                    {
                         self.start_add_remote();
                     }
                 });

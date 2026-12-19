@@ -53,6 +53,7 @@ pub fn filter_entries<'a>(
             StatusFilter::Selected => selected.contains(&app.app_id),
         })
         .filter(|app| match category {
+            Some("Other") => app.category.is_none(),
             Some(cat) => app.category.as_deref() == Some(cat),
             None => true,
         })
@@ -63,12 +64,14 @@ pub fn filter_entries<'a>(
 /// Distinct categories present in the catalog, sorted, plus `None` for
 /// uncategorised entries if any exist.
 pub fn categories(entries: &[AppEntry]) -> Vec<String> {
-    let mut cats: Vec<String> = entries
+    let mut set: HashSet<String> = entries
         .iter()
         .filter_map(|app| app.category.clone())
-        .collect::<HashSet<_>>()
-        .into_iter()
         .collect();
+    if entries.iter().any(|app| app.category.is_none()) {
+        set.insert("Other".to_owned());
+    }
+    let mut cats: Vec<String> = set.into_iter().collect();
     cats.sort();
     cats
 }
@@ -84,6 +87,9 @@ mod tests {
             name: name.to_owned(),
             summary: summary.to_owned(),
             category: cat.map(str::to_owned),
+            version: None,
+            download_size: None,
+            icon: None,
         }
     }
 
@@ -169,6 +175,13 @@ mod tests {
             1
         );
         assert_eq!(categories(&entries), vec!["AudioVideo", "Graphics"]);
+        let other = vec![entry("org.a.B", "B", "", None)];
+        assert_eq!(categories(&other), vec!["Other"]);
+        let empty: HashSet<AppId> = HashSet::new();
+        assert_eq!(
+            filter_entries(&other, "", &empty, StatusFilter::All, &empty, Some("Other")).len(),
+            1
+        );
     }
 
     #[test]

@@ -13,6 +13,12 @@ pub struct AppEntry {
     pub summary: String,
     /// Authoritative AppStream category when available.
     pub category: Option<String>,
+    /// Catalog version reported by Flatpak when available.
+    pub version: Option<String>,
+    /// Download size in bytes when available.
+    pub download_size: Option<u64>,
+    /// Icon path relative to the active AppStream directory when available.
+    pub icon: Option<String>,
 }
 
 impl AppEntry {

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::AppEntry;
 
-pub const CACHE_SCHEMA: u32 = 1;
+pub const CACHE_SCHEMA: u32 = 2;
 pub const CACHE_TTL_SECS: u64 = 12 * 60 * 60;
 pub const MAX_CACHE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CACHED_APPS: usize = 50_000;
@@ -20,6 +20,12 @@ struct CachedApp {
     summary: String,
     #[serde(default)]
     category: Option<String>,
+    #[serde(default)]
+    version: Option<String>,
+    #[serde(default)]
+    download_size: Option<u64>,
+    #[serde(default)]
+    icon: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -71,6 +77,9 @@ pub fn load_cache(path: &Path, now: Option<u64>) -> Option<CachedCatalog> {
             name: app.name,
             summary: app.summary,
             category: app.category,
+            version: app.version,
+            download_size: app.download_size,
+            icon: app.icon,
         })
         .collect();
     Some(CachedCatalog {
@@ -94,6 +103,9 @@ pub fn save_cache(path: &Path, apps: &[AppEntry], fetched_at: u64) -> Result<(),
                 name: app.name.clone(),
                 summary: app.summary.clone(),
                 category: app.category.clone(),
+                version: app.version.clone(),
+                download_size: app.download_size,
+                icon: app.icon.clone(),
             })
             .collect(),
     };
@@ -126,6 +138,9 @@ mod tests {
             name: "Name".to_owned(),
             summary: "Summary".to_owned(),
             category: Some("Utility".to_owned()),
+            version: Some("1.0".to_owned()),
+            download_size: Some(1024),
+            icon: Some("icons/64x64/org.a.App.png".to_owned()),
         }
     }
 
@@ -150,7 +165,7 @@ mod tests {
         assert!(load_cache(&path, None).is_none());
         std::fs::write(
             &path,
-            serde_json::json!({"schema": 2, "fetched_at": 1, "ttl": 10, "apps": []}).to_string(),
+            serde_json::json!({"schema": 3, "fetched_at": 1, "ttl": 10, "apps": []}).to_string(),
         )
         .unwrap();
         assert!(load_cache(&path, None).is_none());
@@ -158,7 +173,7 @@ mod tests {
         assert!(load_cache(&path, None).is_none());
         std::fs::write(
             &path,
-            serde_json::json!({"schema": 1, "fetched_at": 1, "ttl": 10,
+            serde_json::json!({"schema": 2, "fetched_at": 1, "ttl": 10,
                 "apps": [{"app_id": "--bad", "name": "x", "summary": "", "category": null}]})
             .to_string(),
         )

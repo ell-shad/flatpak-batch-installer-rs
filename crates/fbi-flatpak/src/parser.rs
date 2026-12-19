@@ -2,7 +2,9 @@
 
 use fbi_core::{AppEntry, AppId, Installation, InstalledRef, RefKind};
 
-/// Parse `flatpak remote-ls --columns=application,name,description`.
+use crate::remote_info::parse_size;
+
+/// Parse `flatpak remote-ls --columns=application,name,description,version,download-size`.
 /// Rows with invalid app IDs are skipped.
 pub fn parse_catalog(output: &str) -> Vec<AppEntry> {
     let mut rows = Vec::new();
@@ -18,14 +20,20 @@ pub fn parse_catalog(output: &str) -> Vec<AppEntry> {
             continue;
         };
         let raw_summary = parts.next().unwrap_or("");
+        let raw_version = parts.next().unwrap_or("");
+        let raw_download_size = parts.next().unwrap_or("");
         let Ok(app_id) = AppId::parse(raw_id.trim()) else {
             continue;
         };
+        let version = raw_version.trim();
         rows.push(AppEntry {
             app_id,
             name: raw_name.trim().to_owned(),
             summary: raw_summary.trim().to_owned(),
             category: None,
+            version: (!version.is_empty()).then(|| version.to_owned()),
+            download_size: parse_size(raw_download_size),
+            icon: None,
         });
     }
     rows
@@ -76,13 +84,17 @@ mod tests {
             "org.gimp.GIMP\tGIMP\tImage editor\n\
              --assumeyes\tBad\tS\n\
              bad-no-tab\n\
-             org.videolan.VLC\tVLC\tPlayer\n",
+             org.videolan.VLC\tVLC\tPlayer\t3.0.20\t35.4 MB\n",
         );
         let ids: Vec<_> = rows.iter().map(|r| r.app_id.as_str()).collect();
         assert_eq!(ids, vec!["org.gimp.GIMP", "org.videolan.VLC"]);
         assert_eq!(rows[0].name, "GIMP");
         assert_eq!(rows[0].summary, "Image editor");
         assert!(rows[0].category.is_none());
+        assert_eq!(rows[0].version, None);
+        assert_eq!(rows[0].download_size, None);
+        assert_eq!(rows[1].version.as_deref(), Some("3.0.20"));
+        assert!(rows[1].download_size.is_some());
     }
 
     #[test]

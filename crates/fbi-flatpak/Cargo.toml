@@ -11,6 +11,8 @@ workspace = true
 [dependencies]
 fbi-core = { path = "../fbi-core", version = "1.0.0" }
 directories = "6"
+flate2 = "1"
+quick-xml = "0.41"
 nix = { version = "0.32", features = ["signal", "fs"] }
 tokio = { version = "1", features = ["process", "rt", "io-util", "time", "sync", "macros", "net"] }
 

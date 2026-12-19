@@ -553,19 +553,30 @@ fn dispatch(
             let client = client.clone();
             let tx = evt_tx.clone();
             tokio::spawn(async move {
-                let result = client.add_flathub(&installation).await;
-                match result {
-                    Ok(()) => {
-                        let _ = client.update_appstream(&installation).await;
-                        let _ = tx.send(WorkerEvent::RemoteAdded);
-                        let _ = tx.send(WorkerEvent::OpFinished {
-                            op_id,
-                            kind: OpKind::AddRemote,
-                            exit_code: 0,
-                            cancelled: false,
-                            timed_out: false,
-                        });
-                    }
+                match client.add_flathub(&installation).await {
+                    Ok(()) => match client.update_appstream(&installation).await {
+                        Ok(()) => {
+                            let _ = tx.send(WorkerEvent::RemoteAdded);
+                            let _ = tx.send(WorkerEvent::OpFinished {
+                                op_id,
+                                kind: OpKind::AddRemote,
+                                exit_code: 0,
+                                cancelled: false,
+                                timed_out: false,
+                            });
+                        }
+                        Err(error) => {
+                            let _ = tx.send(WorkerEvent::RemoteAdded);
+                            let _ = tx.send(WorkerEvent::OpError {
+                                op_id,
+                                kind: OpKind::AddRemote,
+                                message: format!(
+                                    "AppStream metadata refresh failed after adding the Flathub remote: {error}"
+                                ),
+                                hint: error.hint(),
+                            });
+                        }
+                    },
                     Err(error) => {
                         let _ = tx.send(WorkerEvent::OpError {
                             op_id,
