@@ -963,7 +963,7 @@ checksum = "caf1079563223d5d59d83c85886a56e586cfd5c1a26292e971a0fa266531ac5a"
 
 [[package]]
 name = "fbi-core"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "proptest",
  "serde",
@@ -974,7 +974,7 @@ dependencies = [
 
 [[package]]
 name = "fbi-flatpak"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "directories",
  "fbi-core",
@@ -989,7 +989,7 @@ dependencies = [
 
 [[package]]
 name = "fbi-gui"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "dark-light",
  "directories",
@@ -1012,7 +1012,7 @@ dependencies = [
 
 [[package]]
 name = "fbi-test-support"
-version = "1.0.0"
+version = "1.1.0"
 
 [[package]]
 name = "fdeflate"

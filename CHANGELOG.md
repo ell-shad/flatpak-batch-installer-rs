@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+## 1.1.0 - 2026-12-19
+
+### Added
+
+- Catalog categories read from local AppStream metadata, with an `Other`
+  fallback and a Category column in the catalog list.
+- Cached AppStream icons in the catalog list.
+- Version and download size in the app detail panel.
+- Category filter supports `Other` when uncategorised apps exist.
+- Clear feedback and auth notes for Add Flathub remote and Refresh AppStream
+  actions, including an AppStream refresh error after adding a remote.
+
+### Changed
+
+- Catalog cache schema bumped to 2 to store version, download size and icon.
+- Help and scope text explains that User scope needs no admin password.
+
 ## 1.0.0 - 2026-12-19
 
 ### Added
