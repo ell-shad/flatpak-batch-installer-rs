@@ -33,11 +33,6 @@
         <p>First stable release. Fixes GUI text rendering as empty boxes by bundling egui 0.38 default fonts, retries transient Flatpak spawn failures, and adds the app update check with in-app banner.</p>
       </description>
     </release>
-    <release version="1.0.0-rc.2" date="2026-12-18">
-      <description>
-        <p>App update check, Flatpak transaction guard, and .deb, AppImage and tarball packages for x86_64 and aarch64.</p>
-      </description>
-    </release>
     <release version="0.1.0" date="2026-12-18">
       <description>
         <p>Initial Rust rewrite with egui GUI, catalog and installed-app tabs, preflight review, batch install and uninstall, cache, logs and crash reports.</p>
