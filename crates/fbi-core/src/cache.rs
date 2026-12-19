@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::AppEntry;
 
-pub const CACHE_SCHEMA: u32 = 2;
+pub const CACHE_SCHEMA: u32 = 3;
 pub const CACHE_TTL_SECS: u64 = 12 * 60 * 60;
 pub const MAX_CACHE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CACHED_APPS: usize = 50_000;
@@ -26,6 +26,14 @@ struct CachedApp {
     download_size: Option<u64>,
     #[serde(default)]
     icon: Option<String>,
+    #[serde(default)]
+    developer: Option<String>,
+    #[serde(default)]
+    license: Option<String>,
+    #[serde(default)]
+    homepage: Option<String>,
+    #[serde(default)]
+    screenshots: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -80,6 +88,10 @@ pub fn load_cache(path: &Path, now: Option<u64>) -> Option<CachedCatalog> {
             version: app.version,
             download_size: app.download_size,
             icon: app.icon,
+            developer: app.developer,
+            license: app.license,
+            homepage: app.homepage,
+            screenshots: app.screenshots,
         })
         .collect();
     Some(CachedCatalog {
@@ -106,6 +118,10 @@ pub fn save_cache(path: &Path, apps: &[AppEntry], fetched_at: u64) -> Result<(),
                 version: app.version.clone(),
                 download_size: app.download_size,
                 icon: app.icon.clone(),
+                developer: app.developer.clone(),
+                license: app.license.clone(),
+                homepage: app.homepage.clone(),
+                screenshots: app.screenshots.clone(),
             })
             .collect(),
     };
@@ -141,6 +157,10 @@ mod tests {
             version: Some("1.0".to_owned()),
             download_size: Some(1024),
             icon: Some("icons/64x64/org.a.App.png".to_owned()),
+            developer: Some("Example Developer".to_owned()),
+            license: Some("MIT".to_owned()),
+            homepage: Some("https://example.org".to_owned()),
+            screenshots: vec!["https://example.org/shot1.png".to_owned()],
         }
     }
 
@@ -165,7 +185,7 @@ mod tests {
         assert!(load_cache(&path, None).is_none());
         std::fs::write(
             &path,
-            serde_json::json!({"schema": 3, "fetched_at": 1, "ttl": 10, "apps": []}).to_string(),
+            serde_json::json!({"schema": 4, "fetched_at": 1, "ttl": 10, "apps": []}).to_string(),
         )
         .unwrap();
         assert!(load_cache(&path, None).is_none());
@@ -173,7 +193,7 @@ mod tests {
         assert!(load_cache(&path, None).is_none());
         std::fs::write(
             &path,
-            serde_json::json!({"schema": 2, "fetched_at": 1, "ttl": 10,
+            serde_json::json!({"schema": 3, "fetched_at": 1, "ttl": 10,
                 "apps": [{"app_id": "--bad", "name": "x", "summary": "", "category": null}]})
             .to_string(),
         )

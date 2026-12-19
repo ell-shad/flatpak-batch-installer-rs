@@ -11,5 +11,17 @@ Runtime requirements on target systems: the host `flatpak` command, an X11 or
 Wayland session, and OpenGL/EGL plus xkbcommon libraries. The app manages host
 Flatpaks and must not be installed as a Flatpak itself.
 
-Planned 1.0 artifacts (roadmap Phase 7): `.deb`, AppImage and `.tar.xz` with
-checksums. `.rpm` and Arch packages follow after 1.0.
+Release artifacts: `.deb`, AppImage, `.tar.xz`, `.rpm` and Arch
+`.pkg.tar.zst` with checksums, plus a CycloneDX SBOM from
+`sbom/generate-sbom.py`.
+
+Build scripts:
+
+```bash
+bash packaging/debian/build-deb.sh
+bash packaging/appimage/build-appimage.sh
+bash packaging/tarball/build-tarball.sh
+bash packaging/rpm/build-rpm.sh      # needs rpmbuild
+bash packaging/arch/build-arch.sh    # needs tar and zstd
+python3 packaging/sbom/generate-sbom.py packaging/build/sbom.cdx.json
+```

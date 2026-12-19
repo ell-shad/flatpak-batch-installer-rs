@@ -1,6 +1,35 @@
 # Changelog
 
-## Unreleased
+## 1.2.0 - 2026-12-19
+
+### Added
+
+- Readable category labels (`Audio & Video`, `Games`, ...) in the catalog,
+  filter, detail panel and search; cache schema 3.
+- Developer, license, website and screenshots from local AppStream metadata in
+  the app detail panel. Screenshots open in an in-app viewer with Previous,
+  Next and Open in browser.
+- Sortable catalog and installed tables: click a column header to sort, click
+  again to reverse. The catalog table has a Size column with the download
+  size.
+- Compact sidebar: scope and remote selectors, inline filter rows, and
+  maintenance actions moved to Options.
+- About window with version, author credit and GitHub links
+  (https://github.com/ell-shad).
+- Total download size of the selected apps in the sidebar; free disk space in
+  the preflight report.
+- Broken remote detection and guided `Repair remote...` action (remove with
+  force, add again, refresh AppStream). Installed apps stay.
+- Per-app updates: Installed Apps tab shows pending versions and has
+  `Update Selected (N)`.
+- Installed Apps search, icons, runtime rows with a `Show runtimes` option
+  and a `Kind` column.
+- Remote selector in the sidebar, remote list with add/remove in Options, and
+  validated custom remote URLs.
+- `.rpm` and Arch `.pkg.tar.zst` package scripts; CycloneDX SBOM generated
+  from `Cargo.lock` and published with the release.
+- Headless egui GUI flow test (select -> preflight -> install) with a fake
+  `flatpak`.
 
 ## 1.1.0 - 2026-12-19
 

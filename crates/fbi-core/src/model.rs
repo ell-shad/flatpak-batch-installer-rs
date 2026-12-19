@@ -1,8 +1,10 @@
-//! Catalog and installed-reference models.
+//! Catalog, installed-reference and remote models.
 
 use serde::{Deserialize, Serialize};
 
 use crate::app_id::AppId;
+use crate::filters::category_display_name;
+use crate::remote::RemoteName;
 use crate::scope::Installation;
 
 /// One application entry from the catalog.
@@ -19,10 +21,22 @@ pub struct AppEntry {
     pub download_size: Option<u64>,
     /// Icon path relative to the active AppStream directory when available.
     pub icon: Option<String>,
+    /// Developer name from AppStream when available.
+    #[serde(default)]
+    pub developer: Option<String>,
+    /// Project license from AppStream when available.
+    #[serde(default)]
+    pub license: Option<String>,
+    /// Homepage URL from AppStream when available.
+    #[serde(default)]
+    pub homepage: Option<String>,
+    /// Screenshot image URLs from AppStream when available.
+    #[serde(default)]
+    pub screenshots: Vec<String>,
 }
 
 impl AppEntry {
-    /// Case-insensitive match against app ID, name and summary.
+    /// Case-insensitive match against app ID, name, summary and category.
     /// Query is capped at 200 characters.
     pub fn matches(&self, query: &str) -> bool {
         let q = query.trim().to_lowercase();
@@ -30,7 +44,16 @@ impl AppEntry {
         if q.is_empty() {
             return true;
         }
-        let haystack = format!("{} {} {}", self.app_id, self.name, self.summary).to_lowercase();
+        let category = category_display_name(self.category.as_deref().unwrap_or("Other"));
+        let haystack = format!(
+            "{} {} {} {} {}",
+            self.app_id,
+            self.name,
+            self.summary,
+            self.category.as_deref().unwrap_or(""),
+            category
+        )
+        .to_lowercase();
         haystack.contains(&q)
     }
 }
@@ -39,6 +62,15 @@ impl AppEntry {
 pub enum RefKind {
     App,
     Runtime,
+}
+
+impl RefKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::App => "App",
+            Self::Runtime => "Runtime",
+        }
+    }
 }
 
 /// Typed reference used by operations and events.
@@ -60,4 +92,31 @@ pub struct InstalledRef {
     pub arch: String,
     pub branch: String,
     pub origin: Option<String>,
+}
+
+/// One installed ref with a pending update.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateCandidate {
+    pub installation: Installation,
+    pub app_id: AppId,
+    pub version: Option<String>,
+    pub origin: Option<String>,
+}
+
+/// One configured Flatpak remote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteSummary {
+    pub name: RemoteName,
+    pub title: Option<String>,
+    pub url: Option<String>,
+}
+
+impl RemoteSummary {
+    /// Label for lists: title when available, otherwise the remote name.
+    pub fn label(&self) -> String {
+        match &self.title {
+            Some(title) if !title.trim().is_empty() => format!("{} ({})", self.name, title),
+            _ => self.name.to_string(),
+        }
+    }
 }

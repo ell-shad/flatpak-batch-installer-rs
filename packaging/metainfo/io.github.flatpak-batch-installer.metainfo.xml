@@ -28,6 +28,11 @@
   </developer>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="1.2.0" date="2026-12-19">
+      <description>
+        <p>Adds readable category labels, richer app details with an in-app screenshot viewer, sortable tables with a download size column, a compact sidebar, an About window, per-app updates, a rewritten Installed Apps tab, remote management and broken remote repair, plus RPM and Arch packages and a CycloneDX SBOM.</p>
+      </description>
+    </release>
     <release version="1.1.0" date="2026-12-19">
       <description>
         <p>Adds catalog categories and icons from local AppStream metadata, shows version and download size in the app details, and improves feedback for adding the Flathub remote or refreshing AppStream.</p>

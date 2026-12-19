@@ -51,6 +51,34 @@ impl RemoteName {
     }
 }
 
+/// Check a remote URL entered by the user. Accepts only http(s) URLs with a
+/// host and no whitespace or control characters.
+pub fn validate_remote_url(input: &str) -> Result<(), String> {
+    let value = input.trim();
+    if value.is_empty() {
+        return Err("Remote URL is empty.".to_owned());
+    }
+    if value.len() > 500 {
+        return Err("Remote URL is too long (limit 500 characters).".to_owned());
+    }
+    if value.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("Remote URL contains whitespace or control characters.".to_owned());
+    }
+    let rest = if let Some(rest) = value.strip_prefix("https://") {
+        rest
+    } else if let Some(rest) = value.strip_prefix("http://") {
+        rest
+    } else {
+        return Err("Remote URL must start with https:// or http://.".to_owned());
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_part = host.split(':').next().unwrap_or("");
+    if host_part.is_empty() {
+        return Err("Remote URL has no host.".to_owned());
+    }
+    Ok(())
+}
+
 impl Default for RemoteName {
     fn default() -> Self {
         Self::flathub()
@@ -95,5 +123,16 @@ mod tests {
         assert!(RemoteName::parse("--evil").is_err());
         assert!(RemoteName::parse("bad remote").is_err());
         assert!(RemoteName::parse("").is_err());
+    }
+
+    #[test]
+    fn validates_remote_urls() {
+        assert!(validate_remote_url("https://dl.flathub.org/repo/flathub.flatpakrepo").is_ok());
+        assert!(validate_remote_url("http://example.org/repo").is_ok());
+        assert!(validate_remote_url("--assumeyes").is_err());
+        assert!(validate_remote_url("file:///tmp/repo").is_err());
+        assert!(validate_remote_url("https://").is_err());
+        assert!(validate_remote_url("https://example.org/repo with space").is_err());
+        assert!(validate_remote_url("").is_err());
     }
 }

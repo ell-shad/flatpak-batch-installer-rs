@@ -61,7 +61,7 @@ pub fn filter_entries<'a>(
         .collect()
 }
 
-/// Distinct categories present in the catalog, sorted, plus `None` for
+/// Distinct categories present in the catalog, sorted, plus `"Other"` for
 /// uncategorised entries if any exist.
 pub fn categories(entries: &[AppEntry]) -> Vec<String> {
     let mut set: HashSet<String> = entries
@@ -72,8 +72,40 @@ pub fn categories(entries: &[AppEntry]) -> Vec<String> {
         set.insert("Other".to_owned());
     }
     let mut cats: Vec<String> = set.into_iter().collect();
-    cats.sort();
+    cats.sort_by(|a, b| {
+        category_display_name(a)
+            .to_lowercase()
+            .cmp(&category_display_name(b).to_lowercase())
+            .then_with(|| a.cmp(b))
+    });
     cats
+}
+
+/// Readable label for an AppStream category ID or known subcategory.
+/// Unknown IDs are returned unchanged.
+pub fn category_display_name(category: &str) -> &str {
+    match category {
+        "AudioVideo" | "Audio" | "Video" | "Music" | "Player" | "TV" | "Recorder" | "Mixer"
+        | "Sequencer" | "MIDI" | "AudioVideoEditing" => "Audio & Video",
+        "Development" | "IDE" | "Debugger" | "Building" | "Profiling" | "RevisionControl"
+        | "WebDevelopment" => "Development",
+        "Education" => "Education",
+        "Game" | "Emulator" | "ArcadeGame" | "ActionGame" | "StrategyGame" | "LogicGame"
+        | "Simulation" => "Games",
+        "Graphics" | "2DGraphics" | "3DGraphics" | "RasterGraphics" | "VectorGraphics"
+        | "Photography" => "Graphics",
+        "Network" | "Chat" | "Email" | "InstantMessaging" | "Feed" | "News" | "WebBrowser"
+        | "FileTransfer" | "RemoteAccess" | "P2P" => "Internet & Network",
+        "Office" | "Finance" | "Spreadsheet" | "WordProcessor" | "Presentation" | "Calendar" => {
+            "Office"
+        }
+        "Science" => "Science",
+        "Settings" => "Settings",
+        "System" | "Security" | "Monitor" | "FileTools" => "System",
+        "Utility" => "Utilities",
+        "Other" => "Other",
+        other => other,
+    }
 }
 
 #[cfg(test)]
@@ -90,6 +122,10 @@ mod tests {
             version: None,
             download_size: None,
             icon: None,
+            developer: None,
+            license: None,
+            homepage: None,
+            screenshots: Vec::new(),
         }
     }
 
@@ -182,6 +218,11 @@ mod tests {
             filter_entries(&other, "", &empty, StatusFilter::All, &empty, Some("Other")).len(),
             1
         );
+        assert_eq!(category_display_name("AudioVideo"), "Audio & Video");
+        assert_eq!(category_display_name("Custom"), "Custom");
+        assert!(entries[1].matches("video"));
+        assert!(entries[1].matches("audio & video"));
+        assert!(entries[0].matches("graphics"));
     }
 
     #[test]

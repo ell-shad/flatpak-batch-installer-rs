@@ -19,11 +19,12 @@ pub mod version;
 pub use app_id::{AppId, AppIdError};
 pub use cache::{CACHE_TTL_SECS, CachedCatalog, load_cache, save_cache};
 pub use error::FlatpakError;
-pub use model::{AppEntry, InstalledRef, Ref, RefKind};
+pub use filters::category_display_name;
+pub use model::{AppEntry, InstalledRef, Ref, RefKind, RemoteSummary, UpdateCandidate};
 pub use preflight::{
     Action, AppPreflight, Finding, PermissionRisk, PreflightInput, PreflightReport, RemoteInfo,
     Severity, Totals, evaluate_preflight, format_bytes, permission_risks,
 };
-pub use remote::{RemoteName, RemoteNameError};
+pub use remote::{RemoteName, RemoteNameError, validate_remote_url};
 pub use scope::{Installation, Scope};
 pub use version::{Version, is_newer};

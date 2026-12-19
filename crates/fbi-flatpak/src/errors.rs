@@ -33,6 +33,16 @@ pub fn classify_flatpak_error(
             remote: remote.as_str().to_owned(),
         };
     }
+    if low.contains("public key not found")
+        || low.contains("check signature")
+        || low.contains("signature")
+        || (low.contains("gpg") && (low.contains("error") || low.contains("fail")))
+    {
+        return FlatpakError::RemoteBroken {
+            remote: remote.as_str().to_owned(),
+            detail: trimmed.to_owned(),
+        };
+    }
     if low.contains("multiple installations") || low.contains("found in multiple") {
         return FlatpakError::AmbiguousInstallation {
             remote: remote.as_str().to_owned(),
@@ -106,5 +116,13 @@ mod tests {
         ));
         let empty = classify_flatpak_error("  ", &Installation::User, &remote);
         assert!(empty.to_string().contains("no error message"));
+
+        let broken = classify_flatpak_error(
+            "error: Can't check signature: public key not found",
+            &Installation::User,
+            &remote,
+        );
+        assert!(matches!(broken, FlatpakError::RemoteBroken { .. }));
+        assert!(broken.hint().unwrap().contains("Repair remote"));
     }
 }

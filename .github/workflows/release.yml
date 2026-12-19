@@ -30,7 +30,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libxkbcommon-dev libwayland-dev libx11-dev libgl1-mesa-dev \
-            libegl1-mesa-dev pkg-config desktop-file-utils appstream xz-utils
+            libegl1-mesa-dev pkg-config desktop-file-utils appstream xz-utils \
+            rpm zstd
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
         with:
           toolchain: 1.100.1
@@ -49,8 +50,10 @@ jobs:
           bash packaging/debian/build-deb.sh
           bash packaging/appimage/build-appimage.sh
           bash packaging/tarball/build-tarball.sh
+          bash packaging/rpm/build-rpm.sh
+          bash packaging/arch/build-arch.sh
           cd packaging/build
-          sha256sum *.deb *.AppImage *.tar.xz > SHA256SUMS
+          sha256sum *.deb *.AppImage *.tar.xz *.rpm *.pkg.tar.zst > SHA256SUMS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v4
         with:
           name: release-${{ matrix.arch }}
@@ -58,10 +61,25 @@ jobs:
             packaging/build/*.deb
             packaging/build/*.AppImage
             packaging/build/*.tar.xz
+            packaging/build/*.rpm
+            packaging/build/*.pkg.tar.zst
             packaging/build/SHA256SUMS
 
+  sbom:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v5
+        with:
+          persist-credentials: false
+      - name: Generate CycloneDX SBOM
+        run: python3 packaging/sbom/generate-sbom.py packaging/build/sbom.cdx.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v4
+        with:
+          name: sbom
+          path: packaging/build/sbom.cdx.json
+
   publish:
-    needs: build
+    needs: [build, sbom]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v4
@@ -69,10 +87,14 @@ jobs:
           pattern: release-*
           merge-multiple: true
           path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v4
+        with:
+          name: sbom
+          path: dist
       - name: Combine checksums
         run: |
           cd dist
-          sha256sum *.deb *.AppImage *.tar.xz > SHA256SUMS
+          sha256sum *.deb *.AppImage *.tar.xz *.rpm *.pkg.tar.zst > SHA256SUMS
       - uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v2
         with:
           files: dist/*

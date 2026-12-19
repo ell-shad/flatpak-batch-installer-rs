@@ -9,7 +9,7 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
-fbi-core = { path = "../fbi-core", version = "1.1.0" }
+fbi-core = { path = "../fbi-core", version = "1.2.0" }
 directories = "6"
 flate2 = "1"
 quick-xml = "0.41"
@@ -17,6 +17,6 @@ nix = { version = "0.32", features = ["signal", "fs"] }
 tokio = { version = "1", features = ["process", "rt", "io-util", "time", "sync", "macros", "net"] }
 
 [dev-dependencies]
-fbi-test-support = { path = "../fbi-test-support", version = "1.1.0" }
+fbi-test-support = { path = "../fbi-test-support", version = "1.2.0" }
 tempfile = "3"
 serde_json = "1"

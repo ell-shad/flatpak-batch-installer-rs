@@ -143,3 +143,42 @@ async fn missing_executable_catalog_errors_flatpak_missing() {
     let error = client.catalog(&Installation::User).await.unwrap_err();
     assert!(matches!(error, FlatpakError::FlatpakMissing));
 }
+
+#[tokio::test]
+async fn broken_signature_is_typed_and_repair_runs_delete_add_update() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("args.txt");
+    let exe = write_script(
+        dir.path(),
+        &format!(
+            "printf '%s\\n' \"$*\" >> '{}'\n\
+             case \" $* \" in\n\
+               *\" remotes \"*) printf 'flathub\\n' ;;\n\
+               *\" remote-ls \"*) printf 'error: signature check failed: public key not found\\n' >&2; exit 1 ;;\n\
+               *) exit 0 ;;\n\
+             esac",
+            log.display()
+        ),
+    );
+    let client = FlatpakClient::with_exe(exe);
+    let error = client.catalog(&Installation::User).await.unwrap_err();
+    assert!(matches!(error, FlatpakError::RemoteBroken { .. }));
+    assert!(error.hint().unwrap().contains("Repair remote"));
+
+    client.repair_remote(&Installation::User).await.unwrap();
+    let logged = std::fs::read_to_string(&log).unwrap();
+    let lines: Vec<_> = logged.lines().collect();
+    let delete_idx = lines
+        .iter()
+        .position(|line| line.contains("remote-delete --force flathub"))
+        .unwrap();
+    let add_idx = lines
+        .iter()
+        .position(|line| line.contains("remote-add --if-not-exists flathub"))
+        .unwrap();
+    let update_idx = lines
+        .iter()
+        .position(|line| line.contains("update --appstream flathub"))
+        .unwrap();
+    assert!(delete_idx < add_idx && add_idx < update_idx);
+}

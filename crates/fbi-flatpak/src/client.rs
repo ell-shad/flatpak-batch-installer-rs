@@ -5,12 +5,15 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use fbi_core::{AppEntry, AppId, FlatpakError, Installation, InstalledRef, RemoteInfo, RemoteName};
+use fbi_core::{
+    AppEntry, AppId, FlatpakError, Installation, InstalledRef, RemoteInfo, RemoteName,
+    RemoteSummary, UpdateCandidate, validate_remote_url,
+};
 use tokio::sync::mpsc;
 
 use crate::errors::classify_flatpak_error;
 use crate::errors::{is_missing_ref, is_unknown_option};
-use crate::parser::{parse_catalog, parse_installed};
+use crate::parser::{parse_catalog, parse_installed, parse_remotes, parse_runtimes, parse_updates};
 use crate::process::{
     CancelToken, CommandSpec, EngineEvent, StreamOutcome, run_capture, run_streaming,
 };
@@ -114,6 +117,23 @@ impl FlatpakClient {
             .collect())
     }
 
+    /// Configured remotes with title and URL for one installation.
+    pub async fn remote_summaries(
+        &self,
+        installation: &Installation,
+    ) -> Result<Vec<RemoteSummary>, FlatpakError> {
+        let args = remotes_detailed_args(installation)?;
+        let captured = run_capture(self.spec(args), LIST_TIMEOUT).await?;
+        if captured.exit_code != 0 {
+            return Err(classify_flatpak_error(
+                &captured.stderr,
+                installation,
+                &self.remote,
+            ));
+        }
+        Ok(parse_remotes(&captured.stdout))
+    }
+
     /// `flatpak remote-info` for one app; `Ok(None)` when the app/ref is not
     /// present in the remote. Retries without `--show-permissions` on old
     /// Flatpak versions.
@@ -205,18 +225,13 @@ impl FlatpakClient {
         Ok(parse_installed(&captured.stdout, installation))
     }
 
-    /// Add the default remote with `--if-not-exists` (explicit user action only).
-    pub async fn add_flathub(&self, installation: &Installation) -> Result<(), FlatpakError> {
-        let mut args = installation_args(installation)?;
-        for arg in [
-            "remote-add",
-            "--if-not-exists",
-            self.remote.as_str(),
-            "https://dl.flathub.org/repo/flathub.flatpakrepo",
-        ] {
-            args.push(OsString::from(arg));
-        }
-        let captured = run_capture(self.spec(args), APPSTREAM_TIMEOUT).await?;
+    /// Installed runtimes for one installation.
+    pub async fn installed_runtimes(
+        &self,
+        installation: &Installation,
+    ) -> Result<Vec<InstalledRef>, FlatpakError> {
+        let args = runtimes_args(installation)?;
+        let captured = run_capture(self.spec(args), LIST_TIMEOUT).await?;
         if captured.exit_code != 0 {
             return Err(classify_flatpak_error(
                 &captured.stderr,
@@ -224,7 +239,90 @@ impl FlatpakClient {
                 &self.remote,
             ));
         }
+        Ok(parse_runtimes(&captured.stdout, installation))
+    }
+
+    /// Installed apps in `self.remote` that have a pending update.
+    pub async fn available_updates(
+        &self,
+        installation: &Installation,
+    ) -> Result<Vec<UpdateCandidate>, FlatpakError> {
+        let args = updates_args(installation, &self.remote)?;
+        let captured = run_capture(self.spec(args), LIST_TIMEOUT).await?;
+        if captured.exit_code != 0 {
+            return Err(classify_flatpak_error(
+                &captured.stderr,
+                installation,
+                &self.remote,
+            ));
+        }
+        Ok(parse_updates(&captured.stdout, installation))
+    }
+
+    /// Add a remote with `--if-not-exists` (explicit user action only).
+    pub async fn add_remote(
+        &self,
+        installation: &Installation,
+        remote: &RemoteName,
+        url: &str,
+    ) -> Result<(), FlatpakError> {
+        let args = add_remote_args(installation, remote, url)?;
+        let captured = run_capture(self.spec(args), APPSTREAM_TIMEOUT).await?;
+        if captured.exit_code != 0 {
+            return Err(classify_flatpak_error(
+                &captured.stderr,
+                installation,
+                remote,
+            ));
+        }
         Ok(())
+    }
+
+    /// Add the default Flathub remote with `--if-not-exists`.
+    pub async fn add_flathub(&self, installation: &Installation) -> Result<(), FlatpakError> {
+        let remote = RemoteName::flathub();
+        self.add_remote(
+            installation,
+            &remote,
+            "https://dl.flathub.org/repo/flathub.flatpakrepo",
+        )
+        .await
+    }
+
+    /// Remove a remote. Use `force` only for repair.
+    pub async fn remove_remote(
+        &self,
+        installation: &Installation,
+        remote: &RemoteName,
+        force: bool,
+    ) -> Result<(), FlatpakError> {
+        let args = remove_remote_args(installation, remote, force)?;
+        let captured = run_capture(self.spec(args), APPSTREAM_TIMEOUT).await?;
+        if captured.exit_code != 0 {
+            return Err(classify_flatpak_error(
+                &captured.stderr,
+                installation,
+                remote,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Remove and re-add the configured remote, then refresh its AppStream
+    /// metadata. Installed apps stay. Explicit user action only.
+    pub async fn repair_remote(&self, installation: &Installation) -> Result<(), FlatpakError> {
+        let names = self.remotes(installation).await?;
+        if names.iter().any(|name| name == self.remote.as_str()) {
+            self.remove_remote(installation, &self.remote, true).await?;
+        }
+        let remote = RemoteName::flathub();
+        self.add_remote(
+            installation,
+            &remote,
+            "https://dl.flathub.org/repo/flathub.flatpakrepo",
+        )
+        .await?;
+        self.update_appstream(installation).await
     }
 
     pub async fn update_appstream(&self, installation: &Installation) -> Result<(), FlatpakError> {
@@ -265,14 +363,16 @@ impl FlatpakClient {
         run_streaming(self.spec(args), events, cancel, None, DEFAULT_GRACE).await
     }
 
-    /// Update all installed apps for one installation. Cancel with the token.
+    /// Update all installed apps, or only `ids` when given, for one
+    /// installation. Cancel with the token.
     pub async fn update(
         &self,
         installation: &Installation,
+        ids: &[AppId],
         events: Option<mpsc::Sender<EngineEvent>>,
         cancel: CancelToken,
     ) -> Result<StreamOutcome, FlatpakError> {
-        let args = update_args(installation)?;
+        let args = update_args(installation, ids)?;
         run_streaming(self.spec(args), events, cancel, None, DEFAULT_GRACE).await
     }
 }
@@ -280,6 +380,14 @@ impl FlatpakClient {
 pub fn remotes_args(installation: &Installation) -> Result<Vec<OsString>, FlatpakError> {
     let mut args = installation_args(installation)?;
     for arg in ["remotes", "--columns=name"] {
+        args.push(OsString::from(arg));
+    }
+    Ok(args)
+}
+
+fn remotes_detailed_args(installation: &Installation) -> Result<Vec<OsString>, FlatpakError> {
+    let mut args = installation_args(installation)?;
+    for arg in ["remotes", "--columns=name,title,url"] {
         args.push(OsString::from(arg));
     }
     Ok(args)
@@ -357,6 +465,57 @@ pub fn installed_args(installation: &Installation) -> Result<Vec<OsString>, Flat
     Ok(args)
 }
 
+pub fn runtimes_args(installation: &Installation) -> Result<Vec<OsString>, FlatpakError> {
+    let mut args = installation_args(installation)?;
+    for arg in [
+        "list",
+        "--runtime",
+        "--columns=application,name,version,origin,arch,branch",
+    ] {
+        args.push(OsString::from(arg));
+    }
+    Ok(args)
+}
+
+pub fn updates_args(
+    installation: &Installation,
+    remote: &RemoteName,
+) -> Result<Vec<OsString>, FlatpakError> {
+    let mut args = installation_args(installation)?;
+    for arg in ["remote-ls", remote.as_str(), "--updates", "--app"] {
+        args.push(OsString::from(arg));
+    }
+    args.push(OsString::from("--columns=application,version,origin"));
+    Ok(args)
+}
+
+pub fn add_remote_args(
+    installation: &Installation,
+    remote: &RemoteName,
+    url: &str,
+) -> Result<Vec<OsString>, FlatpakError> {
+    validate_remote_url(url).map_err(FlatpakError::InvalidRef)?;
+    let mut args = installation_args(installation)?;
+    for arg in ["remote-add", "--if-not-exists", remote.as_str(), url.trim()] {
+        args.push(OsString::from(arg));
+    }
+    Ok(args)
+}
+
+pub fn remove_remote_args(
+    installation: &Installation,
+    remote: &RemoteName,
+    force: bool,
+) -> Result<Vec<OsString>, FlatpakError> {
+    let mut args = installation_args(installation)?;
+    args.push(OsString::from("remote-delete"));
+    if force {
+        args.push(OsString::from("--force"));
+    }
+    args.push(OsString::from(remote.as_str()));
+    Ok(args)
+}
+
 pub fn install_args(
     installation: &Installation,
     remote: &RemoteName,
@@ -389,10 +548,25 @@ pub fn uninstall_args(
     Ok(args)
 }
 
-pub fn update_args(installation: &Installation) -> Result<Vec<OsString>, FlatpakError> {
+pub fn update_args(
+    installation: &Installation,
+    ids: &[AppId],
+) -> Result<Vec<OsString>, FlatpakError> {
+    if ids.len() > MAX_BATCH {
+        return Err(FlatpakError::InvalidRef(format!(
+            "expected at most {MAX_BATCH} app IDs, got {}",
+            ids.len()
+        )));
+    }
     let mut args = installation_args(installation)?;
     for arg in ["update", "--noninteractive", "--assumeyes"] {
         args.push(OsString::from(arg));
+    }
+    if !ids.is_empty() {
+        args.push(OsString::from("--"));
+        for id in dedupe(ids) {
+            args.push(OsString::from(id.as_str()));
+        }
     }
     Ok(args)
 }
@@ -457,8 +631,60 @@ mod tests {
             vec!["--user", "update", "--appstream", "flathub"]
         );
         assert_eq!(
-            strings(update_args(&Installation::User).unwrap()),
+            strings(update_args(&Installation::User, &[]).unwrap()),
             vec!["--user", "update", "--noninteractive", "--assumeyes"]
+        );
+        assert_eq!(
+            strings(update_args(&Installation::User, &ids(&["org.a.App", "org.a.App"])).unwrap()),
+            vec![
+                "--user",
+                "update",
+                "--noninteractive",
+                "--assumeyes",
+                "--",
+                "org.a.App"
+            ]
+        );
+        assert_eq!(
+            strings(updates_args(&Installation::User, &RemoteName::flathub()).unwrap()),
+            vec![
+                "--user",
+                "remote-ls",
+                "flathub",
+                "--updates",
+                "--app",
+                "--columns=application,version,origin"
+            ]
+        );
+        assert_eq!(
+            strings(
+                add_remote_args(
+                    &Installation::User,
+                    &RemoteName::flathub(),
+                    "https://dl.flathub.org/repo/flathub.flatpakrepo"
+                )
+                .unwrap()
+            ),
+            vec![
+                "--user",
+                "remote-add",
+                "--if-not-exists",
+                "flathub",
+                "https://dl.flathub.org/repo/flathub.flatpakrepo"
+            ]
+        );
+        assert!(
+            add_remote_args(&Installation::User, &RemoteName::flathub(), "--assumeyes").is_err()
+        );
+        assert_eq!(
+            strings(
+                remove_remote_args(&Installation::User, &RemoteName::flathub(), false).unwrap()
+            ),
+            vec!["--user", "remote-delete", "flathub"]
+        );
+        assert_eq!(
+            strings(remove_remote_args(&Installation::User, &RemoteName::flathub(), true).unwrap()),
+            vec!["--user", "remote-delete", "--force", "flathub"]
         );
         assert_eq!(
             strings(installed_args(&Installation::User).unwrap())[..3],

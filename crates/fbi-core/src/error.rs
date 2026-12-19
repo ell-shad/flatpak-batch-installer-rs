@@ -9,6 +9,8 @@ pub enum FlatpakError {
     FlatpakMissing,
     #[error("remote '{remote}' not found for scope '{scope}'")]
     RemoteMissing { scope: Scope, remote: String },
+    #[error("remote '{remote}' has broken metadata or signing keys: {detail}")]
+    RemoteBroken { remote: String, detail: String },
     #[error("remote '{remote}' found in multiple installations; choose an explicit scope")]
     AmbiguousInstallation { remote: String },
     #[error("network error: {0}")]
@@ -46,6 +48,11 @@ impl FlatpakError {
             Self::AmbiguousInstallation { .. } => {
                 Some("Pick an explicit scope (User or System) and try again.".to_owned())
             }
+            Self::RemoteBroken { .. } => Some(
+                "The remote metadata or signing key is broken. Use Repair remote to \
+                 remove and re-add the remote, then download the metadata again."
+                    .to_owned(),
+            ),
             Self::PermissionDenied(_) => Some(
                 "System scope shows an administrator login dialog; approve it and try again. \
                  User scope needs no password."

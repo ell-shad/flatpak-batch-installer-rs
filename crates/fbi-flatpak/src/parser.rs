@@ -1,6 +1,9 @@
 //! Parsers for Flatpak column output.
 
-use fbi_core::{AppEntry, AppId, Installation, InstalledRef, RefKind};
+use fbi_core::{
+    AppEntry, AppId, Installation, InstalledRef, RefKind, RemoteName, RemoteSummary,
+    UpdateCandidate,
+};
 
 use crate::remote_info::parse_size;
 
@@ -34,6 +37,10 @@ pub fn parse_catalog(output: &str) -> Vec<AppEntry> {
             version: (!version.is_empty()).then(|| version.to_owned()),
             download_size: parse_size(raw_download_size),
             icon: None,
+            developer: None,
+            license: None,
+            homepage: None,
+            screenshots: Vec::new(),
         });
     }
     rows
@@ -41,6 +48,19 @@ pub fn parse_catalog(output: &str) -> Vec<AppEntry> {
 
 /// Parse `flatpak list --app --columns=application,name,version,origin,arch,branch`.
 pub fn parse_installed(output: &str, installation: &Installation) -> Vec<InstalledRef> {
+    parse_installed_kind(output, installation, RefKind::App)
+}
+
+/// Parse `flatpak list --runtime --columns=application,name,version,origin,arch,branch`.
+pub fn parse_runtimes(output: &str, installation: &Installation) -> Vec<InstalledRef> {
+    parse_installed_kind(output, installation, RefKind::Runtime)
+}
+
+fn parse_installed_kind(
+    output: &str,
+    installation: &Installation,
+    kind: RefKind,
+) -> Vec<InstalledRef> {
     let mut rows = Vec::new();
     for line in output.lines() {
         if line.trim().is_empty() {
@@ -57,7 +77,7 @@ pub fn parse_installed(output: &str, installation: &Installation) -> Vec<Install
         let origin = field(3);
         rows.push(InstalledRef {
             installation: installation.clone(),
-            kind: RefKind::App,
+            kind,
             app_id,
             name: field(1).to_owned(),
             version: field(2).to_owned(),
@@ -68,6 +88,60 @@ pub fn parse_installed(output: &str, installation: &Installation) -> Vec<Install
             },
             arch: field(4).to_owned(),
             branch: field(5).to_owned(),
+        });
+    }
+    rows
+}
+
+/// Parse `flatpak remote-ls --updates --app --columns=application,version,origin`.
+pub fn parse_updates(output: &str, installation: &Installation) -> Vec<UpdateCandidate> {
+    let mut rows = Vec::new();
+    for line in output.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = line.split('\t').collect();
+        let Some(raw_id) = parts.first() else {
+            continue;
+        };
+        let Ok(app_id) = AppId::parse(raw_id.trim()) else {
+            continue;
+        };
+        let field = |index: usize| parts.get(index).map(|s| s.trim()).unwrap_or("");
+        let version = field(1);
+        let origin = field(2);
+        rows.push(UpdateCandidate {
+            installation: installation.clone(),
+            app_id,
+            version: (!version.is_empty()).then(|| version.to_owned()),
+            origin: (!origin.is_empty()).then(|| origin.to_owned()),
+        });
+    }
+    rows
+}
+
+/// Parse `flatpak remotes --columns=name,title,url`. Rows with invalid remote
+/// names are skipped.
+pub fn parse_remotes(output: &str) -> Vec<RemoteSummary> {
+    let mut rows = Vec::new();
+    for line in output.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = line.split('\t').collect();
+        let Some(raw_name) = parts.first() else {
+            continue;
+        };
+        let Ok(name) = RemoteName::parse(raw_name.trim()) else {
+            continue;
+        };
+        let field = |index: usize| parts.get(index).map(|s| s.trim()).unwrap_or("");
+        let title = field(1);
+        let url = field(2);
+        rows.push(RemoteSummary {
+            name,
+            title: (!title.is_empty()).then(|| title.to_owned()),
+            url: (!url.is_empty()).then(|| url.to_owned()),
         });
     }
     rows
@@ -114,5 +188,44 @@ mod tests {
         assert_eq!(rows[0].branch, "stable");
         assert_eq!(rows[1].origin, None);
         assert_eq!(rows[1].arch, "");
+
+        let runtimes = parse_runtimes(
+            "org.freedesktop.Platform\tFreedesktop Platform\t24.08\tflathub\tx86_64\t24.08\n",
+            &installation,
+        );
+        assert_eq!(runtimes.len(), 1);
+        assert_eq!(runtimes[0].kind, RefKind::Runtime);
+        assert_eq!(runtimes[0].app_id.as_str(), "org.freedesktop.Platform");
+    }
+
+    #[test]
+    fn parses_updates_and_remotes() {
+        let updates = parse_updates(
+            "org.gimp.GIMP\t2.10.40\tflathub\n\
+             --evil\t1\tflathub\n\
+             org.videolan.VLC\t\t\n",
+            &Installation::User,
+        );
+        assert_eq!(updates.len(), 2);
+        assert_eq!(updates[0].version.as_deref(), Some("2.10.40"));
+        assert_eq!(updates[0].origin.as_deref(), Some("flathub"));
+        assert_eq!(updates[1].version, None);
+
+        let remotes = parse_remotes(
+            "flathub\tFlathub\thttps://dl.flathub.org/repo/\n\
+             --bad\tBad\thttps://bad.invalid/\n\
+             local\t\t\n",
+        );
+        assert_eq!(remotes.len(), 2);
+        assert_eq!(remotes[0].name.as_str(), "flathub");
+        assert_eq!(remotes[0].title.as_deref(), Some("Flathub"));
+        assert_eq!(
+            remotes[0].url.as_deref(),
+            Some("https://dl.flathub.org/repo/")
+        );
+        assert_eq!(remotes[1].name.as_str(), "local");
+        assert_eq!(remotes[1].title, None);
+        assert_eq!(remotes[0].label(), "flathub (Flathub)");
+        assert_eq!(remotes[1].label(), "local");
     }
 }

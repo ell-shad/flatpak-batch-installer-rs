@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use fbi_core::version::Version;
 use fbi_core::{
-    AppEntry, AppId, Installation, InstalledRef, PreflightReport, is_newer, save_cache,
+    AppEntry, AppId, FlatpakError, Installation, InstalledRef, PreflightReport, RemoteName,
+    RemoteSummary, UpdateCandidate, is_newer, save_cache,
 };
 use fbi_flatpak::{CancelToken, EngineEvent, FlatpakClient, OutputStream, run_preflight};
 
@@ -22,6 +23,8 @@ pub enum OpKind {
     Update,
     UpdateAppstream,
     AddRemote,
+    RemoveRemote,
+    RepairRemote,
 }
 
 impl OpKind {
@@ -31,9 +34,11 @@ impl OpKind {
             Self::Preflight => "Preflight checks",
             Self::Install => "Install",
             Self::Uninstall => "Uninstall",
-            Self::Update => "Update All",
+            Self::Update => "Update",
             Self::UpdateAppstream => "Refresh AppStream metadata",
-            Self::AddRemote => "Add Flathub remote",
+            Self::AddRemote => "Add remote",
+            Self::RemoveRemote => "Remove remote",
+            Self::RepairRemote => "Repair remote",
         }
     }
 }
@@ -81,6 +86,7 @@ fn transaction_info(command: &WorkerCommand) -> Option<(u64, OpKind)> {
         WorkerCommand::Install { op_id, .. } => Some((*op_id, OpKind::Install)),
         WorkerCommand::Uninstall { op_id, .. } => Some((*op_id, OpKind::Uninstall)),
         WorkerCommand::UpdateAll { op_id, .. } => Some((*op_id, OpKind::Update)),
+        WorkerCommand::UpdateSelected { op_id, .. } => Some((*op_id, OpKind::Update)),
         _ => None,
     }
 }
@@ -129,16 +135,24 @@ fn begin_transaction(
 pub enum WorkerCommand {
     RefreshCatalog {
         installation: Installation,
+        remote: RemoteName,
     },
-    LoadAllInstalled,
+    LoadAllInstalled {
+        remote: RemoteName,
+    },
+    LoadRemotes {
+        installation: Installation,
+    },
     RunPreflight {
         op_id: u64,
         installation: Installation,
+        remote: RemoteName,
         ids: Vec<AppId>,
     },
     Install {
         op_id: u64,
         installation: Installation,
+        remote: RemoteName,
         ids: Vec<AppId>,
     },
     Uninstall {
@@ -150,13 +164,31 @@ pub enum WorkerCommand {
         op_id: u64,
         installation: Installation,
     },
+    UpdateSelected {
+        op_id: u64,
+        installation: Installation,
+        ids: Vec<AppId>,
+    },
     UpdateAppstream {
         op_id: u64,
         installation: Installation,
+        remote: RemoteName,
     },
     AddRemote {
         op_id: u64,
         installation: Installation,
+        remote: RemoteName,
+        url: String,
+    },
+    RemoveRemote {
+        op_id: u64,
+        installation: Installation,
+        remote: RemoteName,
+    },
+    RepairRemote {
+        op_id: u64,
+        installation: Installation,
+        remote: RemoteName,
     },
     Cancel {
         op_id: u64,
@@ -180,11 +212,23 @@ pub enum WorkerEvent {
     CatalogFailed {
         message: String,
         hint: Option<String>,
+        repairable: bool,
     },
     Installed {
         rows: Vec<InstalledRef>,
     },
     InstalledFailed {
+        message: String,
+    },
+    Updates {
+        rows: Vec<UpdateCandidate>,
+    },
+    Remotes {
+        installation: Installation,
+        rows: Vec<RemoteSummary>,
+    },
+    RemotesFailed {
+        installation: Installation,
         message: String,
     },
     Preflight {
@@ -208,7 +252,7 @@ pub enum WorkerEvent {
         message: String,
         hint: Option<String>,
     },
-    RemoteAdded,
+    RemotesChanged,
     Status {
         message: String,
     },
@@ -217,7 +261,11 @@ pub enum WorkerEvent {
     },
 }
 
-pub fn spawn_worker(cache_path: PathBuf) -> (Sender<WorkerCommand>, Receiver<WorkerEvent>) {
+/// Start the engine thread. `exe` overrides the `flatpak` path (tests).
+pub fn spawn_worker_with_exe(
+    cache_path: PathBuf,
+    exe: Option<PathBuf>,
+) -> (Sender<WorkerCommand>, Receiver<WorkerEvent>) {
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<WorkerCommand>();
     let (evt_tx, evt_rx) = std::sync::mpsc::channel::<WorkerEvent>();
     let thread_tx = evt_tx.clone();
@@ -231,7 +279,11 @@ pub fn spawn_worker(cache_path: PathBuf) -> (Sender<WorkerCommand>, Receiver<Wor
                 .build();
             match runtime {
                 Ok(runtime) => {
-                    runtime.block_on(run_worker(cmd_rx, evt_tx, cache_path));
+                    let client = match exe {
+                        Some(path) => FlatpakClient::with_exe(path),
+                        None => FlatpakClient::discover(),
+                    };
+                    runtime.block_on(run_worker_with_client(client, cmd_rx, evt_tx, cache_path));
                 }
                 Err(error) => {
                     let _ = thread_tx.send(WorkerEvent::InstalledFailed {
@@ -246,15 +298,6 @@ pub fn spawn_worker(cache_path: PathBuf) -> (Sender<WorkerCommand>, Receiver<Wor
         });
     }
     (cmd_tx, evt_rx)
-}
-
-async fn run_worker(
-    cmd_rx: Receiver<WorkerCommand>,
-    evt_tx: Sender<WorkerEvent>,
-    cache_path: PathBuf,
-) {
-    let client = FlatpakClient::discover();
-    run_worker_with_client(client, cmd_rx, evt_tx, cache_path).await;
 }
 
 async fn run_worker_with_client(
@@ -319,8 +362,11 @@ fn dispatch(
                 let _ = tx.send(WorkerEvent::UpdateChecked { result });
             });
         }
-        WorkerCommand::RefreshCatalog { installation } => {
-            let client = client.clone();
+        WorkerCommand::RefreshCatalog {
+            installation,
+            remote,
+        } => {
+            let client = client.clone().with_remote(remote);
             let tx = evt_tx.clone();
             let cache_path = cache_path.to_path_buf();
             tokio::spawn(async move {
@@ -330,33 +376,61 @@ fn dispatch(
                         let _ = tx.send(WorkerEvent::Catalog { apps });
                     }
                     Err(error) => {
+                        let repairable = matches!(error, FlatpakError::RemoteBroken { .. });
                         let _ = tx.send(WorkerEvent::CatalogFailed {
                             message: error.to_string(),
                             hint: error.hint(),
+                            repairable,
                         });
                     }
                 }
             });
         }
-        WorkerCommand::LoadAllInstalled => {
-            let client = client.clone();
+        WorkerCommand::LoadAllInstalled { remote } => {
+            let client = client.clone().with_remote(remote);
             let tx = evt_tx.clone();
             tokio::spawn(async move {
                 let mut all: Vec<InstalledRef> = Vec::new();
+                let mut updates: Vec<UpdateCandidate> = Vec::new();
                 for installation in [Installation::User, Installation::System] {
                     if let Ok(rows) = client.installed(&installation).await {
                         all.extend(rows);
                     }
+                    if let Ok(rows) = client.installed_runtimes(&installation).await {
+                        all.extend(rows);
+                    }
+                    if let Ok(rows) = client.available_updates(&installation).await {
+                        updates.extend(rows);
+                    }
                 }
                 let _ = tx.send(WorkerEvent::Installed { rows: all });
+                let _ = tx.send(WorkerEvent::Updates { rows: updates });
+            });
+        }
+        WorkerCommand::LoadRemotes { installation } => {
+            let client = client.clone();
+            let tx = evt_tx.clone();
+            tokio::spawn(async move {
+                match client.remote_summaries(&installation).await {
+                    Ok(rows) => {
+                        let _ = tx.send(WorkerEvent::Remotes { installation, rows });
+                    }
+                    Err(error) => {
+                        let _ = tx.send(WorkerEvent::RemotesFailed {
+                            installation,
+                            message: error.to_string(),
+                        });
+                    }
+                }
             });
         }
         WorkerCommand::RunPreflight {
             op_id,
             installation,
+            remote,
             ids,
         } => {
-            let client = client.clone();
+            let client = client.clone().with_remote(remote);
             let tx = evt_tx.clone();
             tokio::spawn(async move {
                 let result = run_preflight(&client, &installation, &ids)
@@ -368,12 +442,13 @@ fn dispatch(
         WorkerCommand::Install {
             op_id,
             installation,
+            remote,
             ids,
         } => {
             let Some(permit) = begin_transaction(guard, evt_tx, op_id, OpKind::Install) else {
                 return;
             };
-            let client = client.clone();
+            let client = client.clone().with_remote(remote);
             let tx = evt_tx.clone();
             let token = take_or_create_token(op_id, tokens);
             let tokens = tokens.clone();
@@ -471,55 +546,37 @@ fn dispatch(
             op_id,
             installation,
         } => {
-            let Some(permit) = begin_transaction(guard, evt_tx, op_id, OpKind::Update) else {
-                return;
-            };
-            let client = client.clone();
-            let tx = evt_tx.clone();
-            let token = take_or_create_token(op_id, tokens);
-            let tokens = tokens.clone();
-            tokio::spawn(async move {
-                let _permit = permit;
-                let (line_tx, mut line_rx) = tokio::sync::mpsc::channel::<EngineEvent>(256);
-                let forward_tx = tx.clone();
-                let forward = tokio::spawn(async move {
-                    while let Some(event) = line_rx.recv().await {
-                        if let EngineEvent::Line { stream, text } = event {
-                            let _ = forward_tx.send(WorkerEvent::OpLine { stream, text });
-                        }
-                    }
-                });
-                let result = client.update(&installation, Some(line_tx), token).await;
-                let _ = forward.await;
-                if let Ok(mut guard) = tokens.lock() {
-                    guard.remove(&op_id);
-                }
-                match result {
-                    Ok(outcome) => {
-                        let _ = tx.send(WorkerEvent::OpFinished {
-                            op_id,
-                            kind: OpKind::Update,
-                            exit_code: outcome.exit_code,
-                            cancelled: outcome.cancelled,
-                            timed_out: outcome.timed_out,
-                        });
-                    }
-                    Err(error) => {
-                        let _ = tx.send(WorkerEvent::OpError {
-                            op_id,
-                            kind: OpKind::Update,
-                            message: error.to_string(),
-                            hint: error.hint(),
-                        });
-                    }
-                }
-            });
+            spawn_update(
+                client.clone(),
+                evt_tx,
+                tokens,
+                guard,
+                op_id,
+                installation,
+                Vec::new(),
+            );
+        }
+        WorkerCommand::UpdateSelected {
+            op_id,
+            installation,
+            ids,
+        } => {
+            spawn_update(
+                client.clone(),
+                evt_tx,
+                tokens,
+                guard,
+                op_id,
+                installation,
+                ids,
+            );
         }
         WorkerCommand::UpdateAppstream {
             op_id,
             installation,
+            remote,
         } => {
-            let client = client.clone();
+            let client = client.clone().with_remote(remote);
             let tx = evt_tx.clone();
             tokio::spawn(async move {
                 match client.update_appstream(&installation).await {
@@ -549,34 +606,42 @@ fn dispatch(
         WorkerCommand::AddRemote {
             op_id,
             installation,
+            remote,
+            url,
         } => {
             let client = client.clone();
             let tx = evt_tx.clone();
             tokio::spawn(async move {
-                match client.add_flathub(&installation).await {
-                    Ok(()) => match client.update_appstream(&installation).await {
-                        Ok(()) => {
-                            let _ = tx.send(WorkerEvent::RemoteAdded);
-                            let _ = tx.send(WorkerEvent::OpFinished {
-                                op_id,
-                                kind: OpKind::AddRemote,
-                                exit_code: 0,
-                                cancelled: false,
-                                timed_out: false,
-                            });
+                match client.add_remote(&installation, &remote, &url).await {
+                    Ok(()) => {
+                        let appstream = client
+                            .clone()
+                            .with_remote(remote.clone())
+                            .update_appstream(&installation)
+                            .await;
+                        let _ = tx.send(WorkerEvent::RemotesChanged);
+                        match appstream {
+                            Ok(()) => {
+                                let _ = tx.send(WorkerEvent::OpFinished {
+                                    op_id,
+                                    kind: OpKind::AddRemote,
+                                    exit_code: 0,
+                                    cancelled: false,
+                                    timed_out: false,
+                                });
+                            }
+                            Err(error) => {
+                                let _ = tx.send(WorkerEvent::OpError {
+                                    op_id,
+                                    kind: OpKind::AddRemote,
+                                    message: format!(
+                                        "AppStream metadata refresh failed after adding the {remote} remote: {error}"
+                                    ),
+                                    hint: error.hint(),
+                                });
+                            }
                         }
-                        Err(error) => {
-                            let _ = tx.send(WorkerEvent::RemoteAdded);
-                            let _ = tx.send(WorkerEvent::OpError {
-                                op_id,
-                                kind: OpKind::AddRemote,
-                                message: format!(
-                                    "AppStream metadata refresh failed after adding the Flathub remote: {error}"
-                                ),
-                                hint: error.hint(),
-                            });
-                        }
-                    },
+                    }
                     Err(error) => {
                         let _ = tx.send(WorkerEvent::OpError {
                             op_id,
@@ -588,7 +653,123 @@ fn dispatch(
                 }
             });
         }
+        WorkerCommand::RemoveRemote {
+            op_id,
+            installation,
+            remote,
+        } => {
+            let client = client.clone();
+            let tx = evt_tx.clone();
+            tokio::spawn(async move {
+                match client.remove_remote(&installation, &remote, false).await {
+                    Ok(()) => {
+                        let _ = tx.send(WorkerEvent::RemotesChanged);
+                        let _ = tx.send(WorkerEvent::OpFinished {
+                            op_id,
+                            kind: OpKind::RemoveRemote,
+                            exit_code: 0,
+                            cancelled: false,
+                            timed_out: false,
+                        });
+                    }
+                    Err(error) => {
+                        let _ = tx.send(WorkerEvent::OpError {
+                            op_id,
+                            kind: OpKind::RemoveRemote,
+                            message: error.to_string(),
+                            hint: error.hint(),
+                        });
+                    }
+                }
+            });
+        }
+        WorkerCommand::RepairRemote {
+            op_id,
+            installation,
+            remote,
+        } => {
+            let client = client.clone().with_remote(remote);
+            let tx = evt_tx.clone();
+            tokio::spawn(async move {
+                match client.repair_remote(&installation).await {
+                    Ok(()) => {
+                        let _ = tx.send(WorkerEvent::RemotesChanged);
+                        let _ = tx.send(WorkerEvent::OpFinished {
+                            op_id,
+                            kind: OpKind::RepairRemote,
+                            exit_code: 0,
+                            cancelled: false,
+                            timed_out: false,
+                        });
+                    }
+                    Err(error) => {
+                        let _ = tx.send(WorkerEvent::RemotesChanged);
+                        let _ = tx.send(WorkerEvent::OpError {
+                            op_id,
+                            kind: OpKind::RepairRemote,
+                            message: error.to_string(),
+                            hint: error.hint(),
+                        });
+                    }
+                }
+            });
+        }
     }
+}
+
+fn spawn_update(
+    client: FlatpakClient,
+    evt_tx: &Sender<WorkerEvent>,
+    tokens: &Arc<Mutex<HashMap<u64, CancelToken>>>,
+    guard: &Arc<OperationGuard>,
+    op_id: u64,
+    installation: Installation,
+    ids: Vec<AppId>,
+) {
+    let Some(permit) = begin_transaction(guard, evt_tx, op_id, OpKind::Update) else {
+        return;
+    };
+    let tx = evt_tx.clone();
+    let token = take_or_create_token(op_id, tokens);
+    let tokens = tokens.clone();
+    tokio::spawn(async move {
+        let _permit = permit;
+        let (line_tx, mut line_rx) = tokio::sync::mpsc::channel::<EngineEvent>(256);
+        let forward_tx = tx.clone();
+        let forward = tokio::spawn(async move {
+            while let Some(event) = line_rx.recv().await {
+                if let EngineEvent::Line { stream, text } = event {
+                    let _ = forward_tx.send(WorkerEvent::OpLine { stream, text });
+                }
+            }
+        });
+        let result = client
+            .update(&installation, &ids, Some(line_tx), token)
+            .await;
+        let _ = forward.await;
+        if let Ok(mut guard) = tokens.lock() {
+            guard.remove(&op_id);
+        }
+        match result {
+            Ok(outcome) => {
+                let _ = tx.send(WorkerEvent::OpFinished {
+                    op_id,
+                    kind: OpKind::Update,
+                    exit_code: outcome.exit_code,
+                    cancelled: outcome.cancelled,
+                    timed_out: outcome.timed_out,
+                });
+            }
+            Err(error) => {
+                let _ = tx.send(WorkerEvent::OpError {
+                    op_id,
+                    kind: OpKind::Update,
+                    message: error.to_string(),
+                    hint: error.hint(),
+                });
+            }
+        }
+    });
 }
 
 const RELEASES_API: &str =
@@ -757,6 +938,7 @@ mod tests {
             .send(WorkerCommand::Install {
                 op_id: 1,
                 installation: Installation::User,
+                remote: RemoteName::flathub(),
                 ids: vec![first_id],
             })
             .unwrap();
@@ -793,6 +975,7 @@ mod tests {
             .send(WorkerCommand::Install {
                 op_id: 4,
                 installation: Installation::User,
+                remote: RemoteName::flathub(),
                 ids: vec![third_id],
             })
             .unwrap();

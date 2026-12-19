@@ -212,6 +212,12 @@ pub fn evaluate_preflight(input: &PreflightInput, installation: Installation) ->
             "System scope needs administrator authentication; Flatpak will show a polkit prompt.",
         ));
     }
+    if let Some(free) = input.disk_free_bytes {
+        global.push(Finding::info(format!(
+            "Free disk space: {}",
+            format_bytes(free)
+        )));
+    }
 
     let installed_ids: HashSet<&AppId> = input.installed.iter().map(|r| &r.app_id).collect();
     let mut totals = Totals {
@@ -437,5 +443,45 @@ mod tests {
         let json = serde_json::to_string(&report).unwrap();
         let back: PreflightReport = serde_json::from_str(&json).unwrap();
         assert_eq!(report, back);
+    }
+
+    #[test]
+    fn disk_space_check_warns_then_blocks() {
+        let mut base = PreflightInput {
+            flatpak_present: true,
+            remote_present: true,
+            infos: vec![(id("org.a.App"), Some(info("org.a.App")))],
+            ..PreflightInput::default()
+        };
+        // Exactly enough for the install plus the 256 MiB margin: no warning.
+        base.disk_free_bytes = Some(300_000_000 + 256 * 1024 * 1024);
+        let ok = evaluate_preflight(&base, Installation::User);
+        assert!(!ok.global.iter().any(|f| f.message.contains("Disk space")));
+        assert!(
+            ok.global
+                .iter()
+                .any(|f| f.message.contains("Free disk space"))
+        );
+
+        // Tight: more than needed, but under the margin.
+        base.disk_free_bytes = Some(300_000_000 + 64 * 1024 * 1024);
+        let tight = evaluate_preflight(&base, Installation::User);
+        assert!(
+            tight
+                .global
+                .iter()
+                .any(|f| f.severity == Severity::Warning && f.message.contains("tight"))
+        );
+
+        // Not enough at all.
+        base.disk_free_bytes = Some(10_000_000);
+        let blocked = evaluate_preflight(&base, Installation::User);
+        assert!(blocked.has_blockers());
+        assert!(
+            blocked
+                .global
+                .iter()
+                .any(|f| f.message.contains("Not enough disk space"))
+        );
     }
 }

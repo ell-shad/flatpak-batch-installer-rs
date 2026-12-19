@@ -21,9 +21,12 @@ Implemented in this repository:
   parsers for catalog/installed/`remote-info`, isolated error classification,
   read-only preflight gathering.
 - `fbi-gui`: egui/eframe + glow application shell with virtualized catalog
-  table, installed-apps tab with scope-aware uninstall, search/status/category
-  filters, detail panel, preflight review modal, confirmation modals, streaming
-  log, Cancel, Save/Load selection, themes, keyboard shortcuts, help, options,
+  table with icons and readable categories, installed-apps tab with search,
+  runtime toggle, per-app update selection and scope-aware uninstall,
+  search/status/category filters, detail panel with AppStream details,
+  selection download size, preflight review modal, remote selector and remote
+  management, broken-remote repair, confirmation modals, streaming log,
+  Cancel, Save/Load selection, themes, keyboard shortcuts, help, options,
   panic hook with crash report and rotated logs.
 - `fbi-test-support`: fake `flatpak` fixture helper and integration tests.
 
@@ -70,18 +73,23 @@ in Options.
 
 ## Packaging
 
-Prebuilt packages are planned as `.deb`, AppImage and `.tar.xz` (desktop entry,
-AppStream metainfo, icon and man page included). Build scripts:
+Prebuilt packages are built as `.deb`, AppImage, `.tar.xz`, `.rpm` and Arch
+`.pkg.tar.zst` (desktop entry, AppStream metainfo, icon and man page included).
+Build scripts:
 
 ```bash
 cargo build --release --locked
 bash packaging/debian/build-deb.sh
 bash packaging/appimage/build-appimage.sh
 bash packaging/tarball/build-tarball.sh
+bash packaging/rpm/build-rpm.sh      # needs rpmbuild
+bash packaging/arch/build-arch.sh    # needs tar and zstd
+python3 packaging/sbom/generate-sbom.py packaging/build/sbom.cdx.json
 ```
 
-The release workflow builds x86_64 and aarch64 artifacts on version tags and
-publishes SHA-256 checksums. `.rpm` and Arch packages follow after 1.0.
+The release workflow builds x86_64 and aarch64 artifacts on version tags. It
+pins the linuxdeploy digest, publishes SHA-256 checksums and uploads a
+CycloneDX SBOM.
 
 ## Keyboard shortcuts
 
