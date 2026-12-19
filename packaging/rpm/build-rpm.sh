@@ -64,11 +64,11 @@ install -Dm644 %{fbi_root}/LICENSE \
 /usr/share/applications/io.github.flatpak-batch-installer.desktop
 /usr/share/metainfo/io.github.flatpak-batch-installer.metainfo.xml
 /usr/share/icons/hicolor/512x512/apps/io.github.flatpak-batch-installer.png
-/usr/share/man/man1/flatpak-batch-installer.1
+/usr/share/man/man1/flatpak-batch-installer.1*
 /usr/share/licenses/flatpak-batch-installer/LICENSE
 
 %changelog
-* Fri Dec 19 2026 Elshad Guliyev <19703043+ell-shad@users.noreply.github.com> - @VERSION@-1
+* Sat Dec 19 2026 Elshad Guliyev <19703043+ell-shad@users.noreply.github.com> - @VERSION@-1
 - Release package
 EOF
 sed -i "s/@VERSION@/${VERSION}/g" "$SPEC"
