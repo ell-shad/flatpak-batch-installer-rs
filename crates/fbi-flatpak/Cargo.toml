@@ -12,7 +12,7 @@ workspace = true
 fbi-core = { path = "../fbi-core", version = "1.2.0" }
 directories = "6"
 flate2 = "1"
-quick-xml = "0.41"
+quick-xml = "0.43"
 nix = { version = "0.32", features = ["signal", "fs"] }
 tokio = { version = "1", features = ["process", "rt", "io-util", "time", "sync", "macros", "net"] }
 
