@@ -33,6 +33,7 @@ const DEFAULT_GRACE: Duration = Duration::from_secs(5);
 pub struct FlatpakClient {
     exe: PathBuf,
     remote: RemoteName,
+    enrich_appstream: bool,
 }
 
 impl FlatpakClient {
@@ -44,6 +45,7 @@ impl FlatpakClient {
         Self {
             exe,
             remote: RemoteName::flathub(),
+            enrich_appstream: true,
         }
     }
 
@@ -51,11 +53,19 @@ impl FlatpakClient {
         Self {
             exe: exe.into(),
             remote: RemoteName::flathub(),
+            enrich_appstream: true,
         }
     }
 
     pub fn with_remote(mut self, remote: RemoteName) -> Self {
         self.remote = remote;
+        self
+    }
+
+    /// Skip local AppStream enrichment in `catalog`. Used by tests so that
+    /// host metadata cannot change fixture output.
+    pub fn without_appstream(mut self) -> Self {
+        self.enrich_appstream = false;
         self
     }
 
@@ -264,16 +274,18 @@ impl FlatpakClient {
             };
             return Err(FlatpakError::Other(message));
         }
-        let mut enriched = rows.clone();
-        let installation = installation.clone();
-        let remote = self.remote.clone();
-        if let Ok(result) = tokio::task::spawn_blocking(move || {
-            crate::appstream::enrich_catalog(&mut enriched, &installation, &remote);
-            enriched
-        })
-        .await
-        {
-            rows = result;
+        if self.enrich_appstream {
+            let mut enriched = rows.clone();
+            let installation = installation.clone();
+            let remote = self.remote.clone();
+            if let Ok(result) = tokio::task::spawn_blocking(move || {
+                crate::appstream::enrich_catalog(&mut enriched, &installation, &remote);
+                enriched
+            })
+            .await
+            {
+                rows = result;
+            }
         }
         Ok(rows)
     }

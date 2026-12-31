@@ -169,6 +169,13 @@ enum Capture {
     Screenshot,
 }
 
+fn has_lang_attr(start: &BytesStart<'_>) -> bool {
+    start.attributes().flatten().any(|attr| {
+        let key = attr.key.as_ref();
+        key == b"xml:lang" || key == b"lang"
+    })
+}
+
 fn url_type_is_homepage(start: &BytesStart<'_>) -> bool {
     for attr in start.attributes().flatten() {
         if attr.key.as_ref() == b"type" {
@@ -328,7 +335,7 @@ pub fn parse_appstream<R: BufRead>(reader: R) -> HashMap<String, AppstreamMeta> 
                         Capture::None
                     }
                     b"id" if parent_is_component => Capture::Id,
-                    b"name" if parent_is_component => Capture::Name,
+                    b"name" if parent_is_component && !has_lang_attr(&start) => Capture::Name,
                     b"categories" if parent_is_component => {
                         in_categories = true;
                         Capture::None
@@ -348,7 +355,10 @@ pub fn parse_appstream<R: BufRead>(reader: R) -> HashMap<String, AppstreamMeta> 
                         screenshots_depth = Some(depth);
                         Capture::None
                     }
-                    b"name" if developer_depth.is_some_and(|d| depth == d + 1) => {
+                    b"name"
+                        if developer_depth.is_some_and(|d| depth == d + 1)
+                            && !has_lang_attr(&start) =>
+                    {
                         Capture::DeveloperName
                     }
                     b"image" if screenshots_depth.is_some_and(|d| depth > d) => Capture::Screenshot,
@@ -610,6 +620,24 @@ mod tests {
         assert_eq!(
             app.screenshots,
             vec!["https://example.org/i.png?x=1&y=2".to_owned()]
+        );
+    }
+
+    #[test]
+    fn prefers_untranslated_name() {
+        let xml = r#"<components>
+  <component type="desktop-application">
+    <id>org.example.Localized</id>
+    <name xml:lang="ar">اسم مترجم</name>
+    <name xml:lang="de">Übersetzt</name>
+    <name>English Name</name>
+    <categories><category>Utility</category></categories>
+  </component>
+</components>"#;
+        let parsed = parse_appstream(Cursor::new(xml));
+        assert_eq!(
+            parsed.get("org.example.Localized").unwrap().name.as_deref(),
+            Some("English Name")
         );
     }
 

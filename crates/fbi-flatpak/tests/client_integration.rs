@@ -47,7 +47,7 @@ async fn catalog_uses_explicit_scope_and_parses_rows() {
             output.display()
         ),
     );
-    let client = FlatpakClient::with_exe(exe);
+    let client = FlatpakClient::with_exe(exe).without_appstream();
     let rows = client.catalog(&Installation::User).await.unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].app_id.as_str(), "org.gimp.GIMP");

@@ -267,6 +267,7 @@ pub struct FbiApp {
     catalog_from_cache: bool,
     catalog_stale: bool,
     catalog_generation: u64,
+    catalog_revision: u64,
     installed: Vec<InstalledRef>,
     installed_loading: bool,
     loading_installed: bool,
@@ -405,6 +406,7 @@ impl FbiApp {
             catalog_from_cache,
             catalog_stale,
             catalog_generation: 0,
+            catalog_revision: 0,
             installed: Vec::new(),
             installed_loading: true,
             loading_installed: false,
@@ -511,6 +513,7 @@ impl FbiApp {
         match load_cache(&path, None) {
             Some(cached) => {
                 self.catalog = cached.apps;
+                self.catalog_revision = self.catalog_revision.wrapping_add(1);
                 self.catalog_from_cache = true;
                 self.catalog_stale = cached.stale;
             }
@@ -1180,6 +1183,7 @@ impl FbiApp {
                 }
                 self.remote_repair_needed = false;
                 self.catalog = apps;
+                self.catalog_revision = self.catalog_revision.wrapping_add(1);
                 self.catalog_from_cache = false;
                 self.catalog_stale = false;
                 self.refresh_appstream_dir();
@@ -1428,6 +1432,7 @@ impl FbiApp {
             remote: self.settings.remote.clone(),
             all_remotes: self.settings.catalog_all_remotes,
             generation: self.catalog_generation,
+            revision: self.catalog_revision,
             installed_hash: std::hash::Hasher::finish(&installed_hash),
             updates_len: self.updates.len(),
             sort: self.catalog_sort,
@@ -4645,6 +4650,7 @@ fn sort_button<T: PartialEq + Copy>(
 #[derive(PartialEq, Eq)]
 struct VisibleKey {
     query: String,
+    revision: u64,
     category: Option<String>,
     status: StatusFilter,
     remote: RemoteName,

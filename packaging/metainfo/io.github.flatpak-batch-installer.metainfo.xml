@@ -28,6 +28,11 @@
   </developer>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="1.3.0" date="2026-12-31">
+      <description>
+        <p>Security and reliability update. Output fixtures come from real Flatpak 1.14.6 and 1.16.0, permission review and download sizes work again, repair no longer removes remotes, reviews match the run plan, and system scope can ask for a password. Adds process-group cancel and timeouts, full-ref uninstall and update, network and URL checks, better preflight, all-remote catalog and selection files, a remotes manager with .flatpakrepo and .flatpakref support, and many GUI improvements such as select-all, status bar, log saving, themes, resizable panels, sort arrows, thumbnails and accessibility labels. Adds release attestations, SBOM and package scripts.</p>
+      </description>
+    </release>
     <release version="1.2.0" date="2026-12-19">
       <description>
         <p>Adds readable category labels, richer app details with an in-app screenshot viewer, sortable tables with a download size column, a compact sidebar, an About window, per-app updates, a rewritten Installed Apps tab, remote management and broken remote repair, plus RPM and Arch packages and a CycloneDX SBOM.</p>

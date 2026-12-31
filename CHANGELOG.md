@@ -1,5 +1,53 @@
 # Changelog
 
+## 1.3.0 - 2026-12-31
+
+### Security
+
+- Real Flatpak 1.14.6 and 1.16.0 fixtures replace hand-written output.
+- Outbound HTTP checks reject private and link-local addresses, cap
+  redirects and file sizes, and allow HTTPS by default.
+- Remote URLs, `.flatpakrepo` and `.flatpakref` files are parsed and checked
+  with size caps and SHA-256 key fingerprints. Raw repository URLs need a GPG
+  key file; GPG verification is never turned off.
+- Child processes run in their own process group with a TERM then KILL cancel
+  ladder and process-group cleanup. Read calls have timeouts.
+
+### Fixed
+
+- Permission review and download sizes work again with the current Flatpak
+  labels; unknown permissions show a warning, never "none".
+- Repair no longer deletes remotes; built-in remotes update in place.
+- The reviewed plan matches the run plan; changing scope during preflight
+  keeps the reviewed plan.
+- System scope can prompt for an administrator password (polkit).
+- Uninstall and update use full refs (kind, arch, branch).
+- First run, repainting and status messages work.
+- Stale catalog across remote or scope; "Update All" scope now matches.
+- AppStream parsing and icon paths refuse traversal; large images are
+  downscaled or refused.
+- Preflight is accurate, shows progress and can be cancelled.
+- App names use the untranslated AppStream name, not a random translated one.
+- The catalog list no longer shows stale empty results after a load.
+
+### Added
+
+- Network hardening: typed HTTP client, proxy from the environment, and
+  no shell execution.
+- Remote manager: presets, add from file or URL, enable/disable, change URL,
+  refresh metadata, verify a new remote and roll back on failure.
+- All-remotes catalog and selection schema 2 with per-app remote; old
+  selection files still load.
+- `.flatpakref` review modal and selection drawer with missing apps.
+- GUI: cached visible list, Ctrl+A select visible, Ctrl+D undo, large
+  selection confirmation, preflight summary with required tick for Critical
+  permissions, log row virtualization and Save, elapsed time, theme-aware
+  colors and system theme polling, resizable panels, sort arrows, cached
+  thumbnails, accessible names.
+- Release workflow: tag/version check, fmt/clippy/test/audit/deny checks,
+  build provenance attestations, cargo-auditable builds, SBOM without
+  dev-only dependencies, Debian glibc 2.39 requirement and packaging docs.
+
 ## 1.2.0 - 2026-12-19
 
 ### Added
