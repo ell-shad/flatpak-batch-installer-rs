@@ -2,28 +2,38 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
-use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, Sender, TryRecvError};
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 use egui_extras::{Column, TableBuilder};
+use fbi_core::cache::cache_path_for;
 use fbi_core::filters::{StatusFilter, categories, category_display_name};
 use fbi_core::preflight::Severity;
-use fbi_core::selection::{load_selection, save_selection};
+use fbi_core::selection::{SelectedApp, load_selection, save_selection};
 use fbi_core::{
-    Action, AppEntry, AppId, Installation, InstalledRef, PreflightReport, RefKind, RemoteName,
-    RemoteSummary, Scope, format_bytes, load_cache, validate_remote_url,
+    Action, AppEntry, AppId, FullRef, Installation, InstalledRef, PreflightReport, RefKind,
+    RemoteName, RemoteSummary, RemoteUrlScheme, Scope, atomic_write, format_bytes, load_cache,
+    valid_cached_icon_path, validate_remote_url,
 };
 use fbi_flatpak::{OutputStream, appstream_active_dir};
 use serde::{Deserialize, Serialize};
 
-use crate::ops::{OpKind, UpdateInfo, WorkerCommand, WorkerEvent, spawn_worker_with_exe};
+use crate::ops::{
+    OpKind, RepoInspection, RepoSource, UpdateInfo, WorkerCommand, WorkerEvent,
+    spawn_worker_with_exe,
+};
 
 const MAX_LOG_LINES: usize = 5000;
 const GITHUB_PROFILE: &str = "https://github.com/ell-shad";
 const SOURCE_REPO: &str = "https://github.com/ell-shad/flatpak-batch-installer-rs";
-const MAX_SCREENSHOT_BYTES: u64 = 12 * 1024 * 1024;
+const MAX_SCREENSHOT_BYTES: usize = 12 * 1024 * 1024;
+const MAX_SCREENSHOT_TEXTURE_SIDE: u32 = 4096;
+const MAX_ICON_TEXTURE_SIDE: u32 = 1024;
+const MAX_ICON_FILE_BYTES: u64 = 1024 * 1024;
+const SCREENSHOT_CACHE_CAPACITY: usize = 8;
+const QUIT_CANCEL_TIMEOUT: Duration = Duration::from_secs(8);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -68,6 +78,12 @@ struct Settings {
     remote: RemoteName,
     #[serde(default)]
     show_runtimes: bool,
+    /// N2: opt-in for downloading screenshots from the internet.
+    #[serde(default)]
+    load_remote_images: bool,
+    /// R5: load the catalog from every configured remote.
+    #[serde(default)]
+    catalog_all_remotes: bool,
 }
 
 impl Default for Settings {
@@ -78,6 +94,8 @@ impl Default for Settings {
             check_updates: true,
             remote: RemoteName::flathub(),
             show_runtimes: false,
+            load_remote_images: false,
+            catalog_all_remotes: false,
         }
     }
 }
@@ -141,13 +159,25 @@ enum InstalledSort {
     Origin,
 }
 
+struct DecodedImage {
+    rgba: Vec<u8>,
+    width: usize,
+    height: usize,
+}
+
 enum ScreenshotState {
-    Loading(Receiver<Result<Vec<u8>, String>>),
+    Loading(Receiver<Result<DecodedImage, String>>),
     Ready {
         texture: egui::TextureHandle,
         size: [usize; 2],
     },
     Failed(String),
+}
+
+#[derive(Debug, Clone)]
+struct PendingOpen {
+    url: String,
+    label: &'static str,
 }
 
 #[derive(Debug, Clone)]
@@ -166,24 +196,38 @@ struct ActiveOp {
 
 #[derive(Debug, Clone)]
 struct PreflightModal {
+    installation: Installation,
+    /// Actionable apps grouped by remote (R5).
+    groups: Vec<(RemoteName, Vec<AppId>)>,
     report: PreflightReport,
+    /// Apps whose Critical permission findings the user confirmed (G4).
+    critical_ack: HashSet<AppId>,
 }
 
 #[derive(Debug, Clone)]
 enum ConfirmKind {
     Uninstall {
-        groups: Vec<(Installation, Vec<AppId>)>,
+        groups: Vec<(Installation, Vec<FullRef>)>,
     },
     UpdateAll {
         installation: Installation,
     },
     UpdateSelected {
-        groups: Vec<(Installation, Vec<AppId>)>,
+        groups: Vec<(Installation, Vec<FullRef>)>,
     },
     AddRemote {
         installation: Installation,
         remote: RemoteName,
         url: String,
+        insecure_http: bool,
+        repo_text: Option<String>,
+        gpg_key_file: Option<PathBuf>,
+    },
+    SetRemoteUrl {
+        installation: Installation,
+        remote: RemoteName,
+        url: String,
+        insecure_http: bool,
     },
     RemoveRemote {
         installation: Installation,
@@ -193,7 +237,12 @@ enum ConfirmKind {
         installation: Installation,
         remote: RemoteName,
     },
+    SelectMany {
+        add: Vec<SelectedApp>,
+    },
 }
+
+const LARGE_SELECTION_THRESHOLD: usize = 50;
 
 #[derive(Debug, Clone)]
 struct ConfirmState {
@@ -205,25 +254,33 @@ pub struct FbiApp {
     paths: AppPaths,
     settings: Settings,
     system_dark: bool,
+    last_theme_check: Instant,
     applied_dark: Option<bool>,
-    cmd_tx: Sender<WorkerCommand>,
+    cmd_tx: tokio::sync::mpsc::UnboundedSender<WorkerCommand>,
     evt_rx: Receiver<WorkerEvent>,
 
     tab: Tab,
     catalog: Vec<AppEntry>,
+    visible_key: Option<VisibleKey>,
+    visible_cache: Vec<usize>,
     appstream_dir: Option<PathBuf>,
     catalog_from_cache: bool,
     catalog_stale: bool,
+    catalog_generation: u64,
     installed: Vec<InstalledRef>,
     installed_loading: bool,
     loading_installed: bool,
-    updates: BTreeMap<(Installation, AppId), Option<String>>,
+    updates: BTreeMap<(Installation, FullRef), Option<String>>,
     remotes: Vec<RemoteSummary>,
     remotes_loading: bool,
     remote_repair_needed: bool,
+    flatpak_bin_override: Option<String>,
 
-    selection: BTreeSet<AppId>,
-    selected_installed: BTreeSet<(Installation, AppId)>,
+    selection: BTreeSet<SelectedApp>,
+    last_cleared_selection: Vec<SelectedApp>,
+    selection_drawer: bool,
+    pending_flatpakref: Option<fbi_flatpak::FlatpakrefInfo>,
+    selected_installed: BTreeSet<(Installation, FullRef)>,
     query: String,
     installed_query: String,
     status_filter: StatusFilter,
@@ -233,19 +290,33 @@ pub struct FbiApp {
     installed_sort: (InstalledSort, bool),
     screenshot_viewer: Option<ScreenshotViewer>,
     screenshot_cache: HashMap<String, ScreenshotState>,
+    screenshot_order: VecDeque<String>,
+    icon_cache: HashMap<String, Option<egui::TextureHandle>>,
+    image_hosts_allowed: HashSet<String>,
+    pending_open_url: Option<PendingOpen>,
     new_remote_name: String,
     new_remote_url: String,
+    repo_url_input: String,
+    repo_info: Option<RepoInspection>,
+    pending_repo_request: Option<u64>,
+    next_repo_request: u64,
+    remote_gpg_key: Option<PathBuf>,
+    remote_url_edit: Option<(RemoteName, String)>,
 
     log: VecDeque<String>,
     show_log: bool,
+    operation_started: Option<Instant>,
     status_message: String,
     error: Option<String>,
 
     active_ops: BTreeMap<u64, ActiveOp>,
     next_op_id: u64,
     preflight_running: bool,
+    preflight_progress: Option<(usize, usize)>,
     preflight_modal: Option<PreflightModal>,
     confirm_modal: Option<ConfirmState>,
+    close_confirm: bool,
+    quit_after_cancel: Option<Instant>,
     show_help: bool,
     show_shortcuts: bool,
     show_options: bool,
@@ -257,7 +328,6 @@ pub struct FbiApp {
 
 impl FbiApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        egui_extras::install_image_loaders(&cc.egui_ctx);
         Self::build(&cc.egui_ctx, AppPaths::discover(), None)
     }
 
@@ -267,50 +337,74 @@ impl FbiApp {
         paths: AppPaths,
         flatpak_exe: Option<PathBuf>,
     ) -> Self {
-        egui_extras::install_image_loaders(&cc.egui_ctx);
         Self::build(&cc.egui_ctx, paths, flatpak_exe)
     }
 
     fn build(ctx: &egui::Context, paths: AppPaths, flatpak_exe: Option<PathBuf>) -> Self {
-        let _ = ctx;
-        let settings = fs::read_to_string(paths.config_dir.join("settings.json"))
-            .ok()
-            .and_then(|raw| serde_json::from_str::<Settings>(&raw).ok())
-            .unwrap_or_default();
+        let settings_path = paths.config_dir.join("settings.json");
+        let (settings, settings_error) = match fs::read_to_string(&settings_path) {
+            Ok(raw) => match serde_json::from_str::<Settings>(&raw) {
+                Ok(settings) => (settings, None),
+                Err(error) => (
+                    Settings::default(),
+                    Some(format!(
+                        "Settings file could not be read ({error}); defaults are used: {}",
+                        settings_path.display()
+                    )),
+                ),
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                (Settings::default(), None)
+            }
+            Err(error) => (
+                Settings::default(),
+                Some(format!(
+                    "Settings file could not be read ({error}); defaults are used."
+                )),
+            ),
+        };
         let system_dark = matches!(dark_light::detect(), Ok(dark_light::Mode::Dark));
-        let cache_path = paths.cache_dir.join("catalog.json");
+        let remote = settings.remote.clone();
+        let installation = Installation::from_scope(settings.scope);
+        let cache_remote = if settings.catalog_all_remotes {
+            None
+        } else {
+            Some(remote.clone())
+        };
+        let cache_path = cache_path_for(&paths.cache_dir, &installation, cache_remote.as_ref());
         let (catalog, catalog_from_cache, catalog_stale) = match load_cache(&cache_path, None) {
             Some(cached) => (cached.apps, true, cached.stale),
             None => (Vec::new(), false, false),
         };
-        let (cmd_tx, evt_rx) = spawn_worker_with_exe(cache_path, flatpak_exe);
-        let remote = settings.remote.clone();
-        let _ = cmd_tx.send(WorkerCommand::LoadAllInstalled {
-            remote: remote.clone(),
-        });
-        let installation = Installation::from_scope(settings.scope);
-        let appstream_dir = appstream_active_dir(&installation, &remote);
-        let _ = cmd_tx.send(WorkerCommand::RefreshCatalog {
-            installation: installation.clone(),
-            remote,
-        });
-        let _ = cmd_tx.send(WorkerCommand::LoadRemotes { installation });
+        let flatpak_bin_override = if flatpak_exe.is_none() {
+            std::env::var_os("FBI_FLATPAK_BIN").map(|value| {
+                let text = value.to_string_lossy().into_owned();
+                tracing::warn!("FBI_FLATPAK_BIN overrides the flatpak executable: {text}");
+                text
+            })
+        } else {
+            None
+        };
+        let (cmd_tx, evt_rx) =
+            spawn_worker_with_exe(paths.cache_dir.clone(), flatpak_exe, Some(ctx.clone()));
         let check_updates = settings.check_updates;
-        if check_updates {
-            let _ = cmd_tx.send(WorkerCommand::CheckUpdate);
-        }
-        Self {
+        let appstream_dir = appstream_active_dir(&installation, &remote);
+        let mut app = Self {
             paths,
             settings,
             system_dark,
+            last_theme_check: Instant::now(),
             applied_dark: None,
             cmd_tx,
             evt_rx,
             tab: Tab::Catalog,
             catalog,
+            visible_key: None,
+            visible_cache: Vec::new(),
             appstream_dir,
             catalog_from_cache,
             catalog_stale,
+            catalog_generation: 0,
             installed: Vec::new(),
             installed_loading: true,
             loading_installed: false,
@@ -318,7 +412,11 @@ impl FbiApp {
             remotes: Vec::new(),
             remotes_loading: true,
             remote_repair_needed: false,
+            flatpak_bin_override,
             selection: BTreeSet::new(),
+            last_cleared_selection: Vec::new(),
+            selection_drawer: false,
+            pending_flatpakref: None,
             selected_installed: BTreeSet::new(),
             query: String::new(),
             installed_query: String::new(),
@@ -329,17 +427,31 @@ impl FbiApp {
             installed_sort: (InstalledSort::Name, true),
             screenshot_viewer: None,
             screenshot_cache: HashMap::new(),
+            screenshot_order: VecDeque::new(),
+            icon_cache: HashMap::new(),
+            image_hosts_allowed: HashSet::new(),
+            pending_open_url: None,
             new_remote_name: String::new(),
             new_remote_url: String::new(),
+            repo_url_input: String::new(),
+            repo_info: None,
+            pending_repo_request: None,
+            next_repo_request: 1,
+            remote_gpg_key: None,
+            remote_url_edit: None,
             log: VecDeque::new(),
             show_log: false,
+            operation_started: None,
             status_message: "Ready.".to_owned(),
-            error: None,
+            error: settings_error,
             active_ops: BTreeMap::new(),
             next_op_id: 1,
             preflight_running: false,
+            preflight_progress: None,
             preflight_modal: None,
             confirm_modal: None,
+            close_confirm: false,
+            quit_after_cancel: None,
             show_help: false,
             show_shortcuts: false,
             show_options: false,
@@ -351,7 +463,16 @@ impl FbiApp {
             } else {
                 None
             },
+        };
+        // T10: route startup through refresh_catalog() so the loading state is
+        // shown instead of "No catalog data yet".
+        app.refresh_catalog();
+        app.refresh_installed();
+        app.refresh_remotes();
+        if check_updates {
+            let _ = app.cmd_tx.send(WorkerCommand::CheckUpdate);
         }
+        app
     }
 
     fn installation(&self) -> Installation {
@@ -360,6 +481,81 @@ impl FbiApp {
 
     fn refresh_appstream_dir(&mut self) {
         self.appstream_dir = appstream_active_dir(&self.installation(), &self.settings.remote);
+    }
+
+    /// Load the cache for the current remote and scope (T11), replacing the
+    /// catalog when this key has no usable cache.
+    fn effective_remote(&self) -> Option<RemoteName> {
+        if self.settings.catalog_all_remotes {
+            None
+        } else {
+            Some(self.settings.remote.clone())
+        }
+    }
+
+    fn selection_key(&self, app: &AppEntry) -> SelectedApp {
+        SelectedApp::new(
+            app.remote
+                .clone()
+                .unwrap_or_else(|| self.settings.remote.clone()),
+            app.app_id.clone(),
+        )
+    }
+
+    fn load_catalog_cache_for_current(&mut self) {
+        let path = cache_path_for(
+            &self.paths.cache_dir,
+            &self.installation(),
+            self.effective_remote().as_ref(),
+        );
+        match load_cache(&path, None) {
+            Some(cached) => {
+                self.catalog = cached.apps;
+                self.catalog_from_cache = true;
+                self.catalog_stale = cached.stale;
+            }
+            None => {
+                self.catalog = Vec::new();
+                self.catalog_from_cache = false;
+                self.catalog_stale = false;
+            }
+        }
+    }
+
+    fn has_update(&self, installation: &Installation, app_id: &AppId) -> bool {
+        self.updates
+            .keys()
+            .any(|(inst, reference)| inst == installation && &reference.app_id == app_id)
+    }
+
+    fn update_for_app(
+        &self,
+        installation: &Installation,
+        app_id: &AppId,
+    ) -> Option<&Option<String>> {
+        self.updates
+            .iter()
+            .find(|((inst, reference), _)| inst == installation && &reference.app_id == app_id)
+            .map(|(_, version)| version)
+    }
+
+    fn update_all_lines(&self, installation: &Installation) -> Vec<String> {
+        let mut lines: Vec<String> = self
+            .updates
+            .iter()
+            .filter(|((inst, _), _)| inst == installation)
+            .map(|((_, reference), version)| match version {
+                Some(version) => format!("{reference} -> v{version}"),
+                None => format!("{reference} -> update available"),
+            })
+            .collect();
+        lines.sort();
+        if lines.is_empty() {
+            lines.push(
+                "Flatpak will check all configured remotes for app and runtime updates.".to_owned(),
+            );
+        }
+        lines
     }
 
     fn refresh_remotes(&mut self) {
@@ -373,11 +569,18 @@ impl FbiApp {
     fn selected_download(&self) -> (u64, bool) {
         let mut total = 0u64;
         let mut missing = false;
-        for id in &self.selection {
+        for selected in &self.selection {
             match self
                 .catalog
                 .iter()
-                .find(|app| &app.app_id == id)
+                .find(|app| {
+                    app.app_id == selected.app_id
+                        && app
+                            .remote
+                            .clone()
+                            .unwrap_or_else(|| self.settings.remote.clone())
+                            == selected.remote
+                })
                 .and_then(|app| app.download_size)
             {
                 Some(size) => total = total.saturating_add(size),
@@ -397,11 +600,13 @@ impl FbiApp {
     }
 
     fn save_settings(&self) {
-        if fs::create_dir_all(&self.paths.config_dir).is_err() {
-            return;
-        }
-        if let Ok(text) = serde_json::to_string_pretty(&self.settings) {
-            let _ = fs::write(self.paths.config_dir.join("settings.json"), text);
+        if let Ok(text) = serde_json::to_string_pretty(&self.settings)
+            && let Err(error) = atomic_write(
+                &self.paths.config_dir.join("settings.json"),
+                text.as_bytes(),
+            )
+        {
+            tracing::warn!("Could not save settings: {error}");
         }
     }
 
@@ -437,22 +642,13 @@ impl FbiApp {
         self.active_ops.values().any(|op| {
             matches!(
                 op.kind,
-                OpKind::Install | OpKind::Uninstall | OpKind::Update
+                OpKind::Install | OpKind::Uninstall | OpKind::Update | OpKind::Preflight
             )
         })
     }
 
     fn remove_op(&mut self, op_id: u64) -> Option<ActiveOp> {
         self.active_ops.remove(&op_id)
-    }
-
-    fn remove_kind(&mut self, kind: OpKind) -> Option<(u64, ActiveOp)> {
-        let id = self
-            .active_ops
-            .iter()
-            .find(|(_, op)| op.kind == kind)
-            .map(|(id, _)| *id)?;
-        self.active_ops.remove(&id).map(|op| (id, op))
     }
 
     fn append_log(&mut self, line: String) {
@@ -469,7 +665,7 @@ impl FbiApp {
             .filter(|(_, op)| {
                 matches!(
                     op.kind,
-                    OpKind::Install | OpKind::Uninstall | OpKind::Update
+                    OpKind::Install | OpKind::Uninstall | OpKind::Update | OpKind::Preflight
                 )
             })
             .map(|(id, _)| *id)
@@ -481,16 +677,11 @@ impl FbiApp {
     }
 
     fn refresh_catalog(&mut self) {
-        if self
-            .active_ops
-            .values()
-            .any(|op| op.kind == OpKind::Refresh)
-        {
-            return;
-        }
         let op_id = self.next_op();
+        self.catalog_generation = self.catalog_generation.wrapping_add(1);
+        let generation = self.catalog_generation;
         let installation = self.installation();
-        let remote = self.settings.remote.clone();
+        let remote = self.effective_remote();
         self.active_ops.insert(
             op_id,
             ActiveOp {
@@ -499,6 +690,8 @@ impl FbiApp {
             },
         );
         let _ = self.cmd_tx.send(WorkerCommand::RefreshCatalog {
+            op_id,
+            generation,
             installation,
             remote,
         });
@@ -510,27 +703,33 @@ impl FbiApp {
             return;
         }
         self.loading_installed = true;
-        let _ = self.cmd_tx.send(WorkerCommand::LoadAllInstalled {
-            remote: self.settings.remote.clone(),
-        });
+        let _ = self.cmd_tx.send(WorkerCommand::LoadAllInstalled);
     }
 
     fn request_preflight(&mut self) {
         if self.selection.is_empty() || self.transaction_busy() || self.preflight_running {
             return;
         }
-        let ids: Vec<AppId> = self.selection.iter().cloned().collect();
-        if ids.len() > fbi_flatpak::MAX_BATCH {
+        let mut grouped: BTreeMap<RemoteName, Vec<AppId>> = BTreeMap::new();
+        for selected in &self.selection {
+            grouped
+                .entry(selected.remote.clone())
+                .or_default()
+                .push(selected.app_id.clone());
+        }
+        let total = self.selection.len();
+        if total > fbi_flatpak::MAX_BATCH {
             self.error = Some(format!(
-                "Too many apps selected ({}). The limit is {} per batch.",
-                ids.len(),
+                "Too many apps selected ({total}). The limit is {} per batch.",
                 fbi_flatpak::MAX_BATCH
             ));
             return;
         }
+        let groups: Vec<(RemoteName, Vec<AppId>)> = grouped.into_iter().collect();
         let op_id = self.next_op();
         let installation = self.installation();
         self.preflight_running = true;
+        self.preflight_progress = Some((0, total));
         self.active_ops.insert(
             op_id,
             ActiveOp {
@@ -541,49 +740,65 @@ impl FbiApp {
         let _ = self.cmd_tx.send(WorkerCommand::RunPreflight {
             op_id,
             installation,
-            remote: self.settings.remote.clone(),
-            ids,
+            groups,
         });
         self.status_message = "Running preflight checks...".to_owned();
     }
 
-    fn start_install(&mut self, ids: Vec<AppId>) {
-        if ids.is_empty() || self.transaction_busy() {
+    /// Start installs from the reviewed plan only, one batch per remote. The
+    /// installation and remotes captured at preflight time are used, never
+    /// current UI state (R5).
+    fn start_install_groups(
+        &mut self,
+        installation: Installation,
+        groups: Vec<(RemoteName, Vec<AppId>)>,
+    ) {
+        let groups: Vec<(RemoteName, Vec<AppId>)> = groups
+            .into_iter()
+            .filter(|(_, ids)| !ids.is_empty())
+            .collect();
+        if groups.is_empty() || self.transaction_busy() {
             return;
         }
-        let op_id = self.next_op();
-        let installation = self.installation();
-        self.append_log(format!(
-            "── Install {} app(s) into {} ──",
-            ids.len(),
-            installation
-        ));
-        self.show_log = true;
-        self.error = None;
-        self.status_message = "Installing...".to_owned();
-        self.active_ops.insert(
-            op_id,
-            ActiveOp {
-                kind: OpKind::Install,
-                installation: Some(installation.clone()),
-            },
-        );
-        let _ = self.cmd_tx.send(WorkerCommand::Install {
-            op_id,
-            installation,
-            remote: self.settings.remote.clone(),
-            ids,
-        });
+        let mut first = true;
+        for (remote, ids) in groups {
+            let op_id = self.next_op();
+            if first {
+                first = false;
+                self.append_log(format!("── Install batch into {} ──", installation));
+                self.show_log = true;
+                self.error = None;
+                self.status_message = "Installing...".to_owned();
+            }
+            self.append_log(format!(
+                "── Install {} app(s) from remote {} ──",
+                ids.len(),
+                remote
+            ));
+            self.active_ops.insert(
+                op_id,
+                ActiveOp {
+                    kind: OpKind::Install,
+                    installation: Some(installation.clone()),
+                },
+            );
+            let _ = self.cmd_tx.send(WorkerCommand::Install {
+                op_id,
+                installation: installation.clone(),
+                remote,
+                ids,
+            });
+        }
     }
 
-    fn start_uninstall_group(&mut self, installation: Installation, ids: Vec<AppId>) {
-        if ids.is_empty() || self.transaction_busy() {
+    fn start_uninstall_group(&mut self, installation: Installation, refs: Vec<FullRef>) {
+        if refs.is_empty() || self.transaction_busy() {
             return;
         }
         let op_id = self.next_op();
         self.append_log(format!(
-            "── Uninstall {} app(s) from {} (app data is kept) ──",
-            ids.len(),
+            "── Uninstall {} ref(s) from {} (app data is kept) ──",
+            refs.len(),
             installation
         ));
         self.show_log = true;
@@ -599,7 +814,7 @@ impl FbiApp {
         let _ = self.cmd_tx.send(WorkerCommand::Uninstall {
             op_id,
             installation,
-            ids,
+            refs,
         });
     }
 
@@ -625,19 +840,19 @@ impl FbiApp {
         });
     }
 
-    fn start_update_selected(&mut self, groups: Vec<(Installation, Vec<AppId>)>) {
+    fn start_update_selected(&mut self, groups: Vec<(Installation, Vec<FullRef>)>) {
         if groups.is_empty() || self.transaction_busy() {
             return;
         }
         let mut first = true;
-        for (installation, ids) in groups {
-            if ids.is_empty() {
+        for (installation, refs) in groups {
+            if refs.is_empty() {
                 continue;
             }
             let op_id = self.next_op();
             if first {
                 first = false;
-                self.append_log(format!("── Update selected apps in {} ──", installation));
+                self.append_log(format!("── Update selected refs in {} ──", installation));
                 self.show_log = true;
                 self.error = None;
                 self.status_message = "Updating selected apps...".to_owned();
@@ -652,7 +867,7 @@ impl FbiApp {
             let _ = self.cmd_tx.send(WorkerCommand::UpdateSelected {
                 op_id,
                 installation,
-                ids,
+                refs,
             });
         }
     }
@@ -673,6 +888,17 @@ impl FbiApp {
         remote: RemoteName,
         url: String,
     ) {
+        self.start_add_remote_with(installation, remote, url, None, None);
+    }
+
+    fn start_add_remote_with(
+        &mut self,
+        installation: Installation,
+        remote: RemoteName,
+        url: String,
+        repo_text: Option<String>,
+        gpg_key_file: Option<PathBuf>,
+    ) {
         if self.maintenance_busy() {
             return;
         }
@@ -690,8 +916,85 @@ impl FbiApp {
             installation,
             remote,
             url,
+            repo_text,
+            gpg_key_file,
         });
+        self.repo_info = None;
+        self.remote_gpg_key = None;
         self.status_message = "Adding remote...".to_owned();
+    }
+
+    fn start_set_remote_url(
+        &mut self,
+        installation: Installation,
+        remote: RemoteName,
+        url: String,
+    ) {
+        if self.maintenance_busy() {
+            return;
+        }
+        self.error = None;
+        let op_id = self.next_op();
+        self.active_ops.insert(
+            op_id,
+            ActiveOp {
+                kind: OpKind::RemoteModify,
+                installation: Some(installation.clone()),
+            },
+        );
+        let _ = self.cmd_tx.send(WorkerCommand::SetRemoteUrl {
+            op_id,
+            installation,
+            remote,
+            url,
+        });
+        self.status_message = "Updating remote URL...".to_owned();
+    }
+
+    fn start_set_remote_enabled(
+        &mut self,
+        installation: Installation,
+        remote: RemoteName,
+        enabled: bool,
+    ) {
+        if self.maintenance_busy() {
+            return;
+        }
+        self.error = None;
+        let op_id = self.next_op();
+        self.active_ops.insert(
+            op_id,
+            ActiveOp {
+                kind: OpKind::RemoteModify,
+                installation: Some(installation.clone()),
+            },
+        );
+        let _ = self.cmd_tx.send(WorkerCommand::SetRemoteEnabled {
+            op_id,
+            installation,
+            remote,
+            enabled,
+        });
+        self.status_message = if enabled {
+            "Enabling remote...".to_owned()
+        } else {
+            "Disabling remote...".to_owned()
+        };
+    }
+
+    fn inspect_flatpakrepo(&mut self, source: RepoSource) {
+        if self.maintenance_busy() {
+            return;
+        }
+        self.error = None;
+        self.repo_info = None;
+        let request_id = self.next_repo_request;
+        self.next_repo_request = self.next_repo_request.wrapping_add(1);
+        self.pending_repo_request = Some(request_id);
+        let _ = self
+            .cmd_tx
+            .send(WorkerCommand::InspectRepo { request_id, source });
+        self.status_message = "Reading .flatpakrepo file...".to_owned();
     }
 
     fn start_remove_remote(&mut self, installation: Installation, remote: RemoteName) {
@@ -737,6 +1040,11 @@ impl FbiApp {
     }
 
     fn start_update_appstream(&mut self) {
+        let remote = self.settings.remote.clone();
+        self.start_update_appstream_for(remote);
+    }
+
+    fn start_update_appstream_for(&mut self, remote: RemoteName) {
         if self.maintenance_busy() {
             return;
         }
@@ -753,7 +1061,7 @@ impl FbiApp {
         let _ = self.cmd_tx.send(WorkerCommand::UpdateAppstream {
             op_id,
             installation,
-            remote: self.settings.remote.clone(),
+            remote,
         });
         self.status_message = "Updating AppStream metadata...".to_owned();
     }
@@ -771,10 +1079,10 @@ impl FbiApp {
         else {
             return;
         };
-        let ids: Vec<AppId> = self.selection.iter().cloned().collect();
-        match save_selection(&path, &ids) {
+        let apps: Vec<SelectedApp> = self.selection.iter().cloned().collect();
+        match save_selection(&path, &apps, &self.settings.remote) {
             Ok(()) => {
-                self.status_message = format!("Saved {} app(s) to {}.", ids.len(), path.display());
+                self.status_message = format!("Saved {} app(s) to {}.", apps.len(), path.display());
             }
             Err(error) => self.error = Some(error.to_string()),
         }
@@ -783,16 +1091,46 @@ impl FbiApp {
     fn load_selection_dialog(&mut self) {
         let Some(path) = rfd::FileDialog::new()
             .set_title("Load selection")
-            .add_filter("Selection files", &["txt", "json"])
+            .add_filter("Selection files", &["txt", "json", "flatpakref"])
             .pick_file()
         else {
             return;
         };
-        match load_selection(&path) {
+        let is_flatpakref = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("flatpakref"));
+        if is_flatpakref {
+            match fs::metadata(&path) {
+                Ok(meta) if meta.len() as usize > fbi_flatpak::MAX_FLATPAKREF_BYTES => {
+                    self.error = Some("The .flatpakref file is too large.".to_owned());
+                }
+                Ok(_) => match fs::read_to_string(&path) {
+                    Ok(text) => match fbi_flatpak::parse_flatpakref(&text) {
+                        Ok(info) => {
+                            self.pending_flatpakref = Some(info);
+                            self.status_message =
+                                "Review the .flatpakref before adding it.".to_owned();
+                        }
+                        Err(error) => {
+                            self.error = Some(format!("Invalid .flatpakref file: {error}"));
+                        }
+                    },
+                    Err(error) => {
+                        self.error = Some(format!("Could not read the .flatpakref: {error}"));
+                    }
+                },
+                Err(error) => {
+                    self.error = Some(format!("Could not read the .flatpakref: {error}"));
+                }
+            }
+            return;
+        }
+        match load_selection(&path, &self.settings.remote) {
             Ok(loaded) => {
-                let count = loaded.ids.len();
-                for id in loaded.ids {
-                    self.selection.insert(id);
+                let count = loaded.apps.len();
+                for app in loaded.apps {
+                    self.selection.insert(app);
                 }
                 self.status_message = format!("Loaded {count} app(s) from {}.", path.display());
                 if loaded.skipped > 0 {
@@ -809,8 +1147,37 @@ impl FbiApp {
 
     fn handle_event(&mut self, event: WorkerEvent) {
         match event {
-            WorkerEvent::Catalog { apps } => {
-                self.remove_kind(OpKind::Refresh);
+            WorkerEvent::RepoInspected { request_id, result } => {
+                if self.pending_repo_request != Some(request_id) {
+                    return;
+                }
+                self.pending_repo_request = None;
+                match result {
+                    Ok(inspection) => {
+                        self.status_message =
+                            "Repository file read. Review it and add it.".to_owned();
+                        self.repo_info = Some(inspection);
+                    }
+                    Err(message) => {
+                        self.error = Some(format!("Could not read the .flatpakrepo: {message}"));
+                    }
+                }
+            }
+            WorkerEvent::Catalog {
+                op_id,
+                generation,
+                installation,
+                remote,
+                apps,
+            } => {
+                self.remove_op(op_id);
+                // T11: drop stale responses from an earlier remote/scope.
+                if generation != self.catalog_generation
+                    || installation != self.installation()
+                    || remote != self.effective_remote()
+                {
+                    return;
+                }
                 self.remote_repair_needed = false;
                 self.catalog = apps;
                 self.catalog_from_cache = false;
@@ -819,11 +1186,21 @@ impl FbiApp {
                 self.status_message = format!("Catalog loaded: {} apps.", self.catalog.len());
             }
             WorkerEvent::CatalogFailed {
+                op_id,
+                generation,
+                installation,
+                remote,
                 message,
                 hint,
                 repairable,
             } => {
-                self.remove_kind(OpKind::Refresh);
+                self.remove_op(op_id);
+                if generation != self.catalog_generation
+                    || installation != self.installation()
+                    || remote != self.effective_remote()
+                {
+                    return;
+                }
                 self.remote_repair_needed = repairable;
                 let full = match hint {
                     Some(hint) => format!("{message}\n{hint}"),
@@ -842,10 +1219,11 @@ impl FbiApp {
                 self.loading_installed = false;
                 self.installed_loading = false;
                 let installed = &self.installed;
-                self.selected_installed.retain(|(installation, id)| {
-                    installed
-                        .iter()
-                        .any(|row| &row.installation == installation && &row.app_id == id)
+                self.selected_installed.retain(|(installation, reference)| {
+                    installed.iter().any(|row| {
+                        &row.installation == installation
+                            && FullRef::from_installed(row).ok().as_ref() == Some(reference)
+                    })
                 });
             }
             WorkerEvent::InstalledFailed { message } => {
@@ -856,7 +1234,7 @@ impl FbiApp {
             WorkerEvent::Updates { rows } => {
                 self.updates = rows
                     .into_iter()
-                    .map(|row| ((row.installation, row.app_id), row.version))
+                    .map(|row| ((row.installation, row.reference), row.version))
                     .collect();
             }
             WorkerEvent::Remotes { installation, rows } => {
@@ -874,13 +1252,51 @@ impl FbiApp {
                     self.error = Some(format!("Could not list remotes: {message}"));
                 }
             }
-            WorkerEvent::Preflight { op_id, result } => {
+            WorkerEvent::PreflightProgress { op_id, done, total } => {
+                let active = self
+                    .active_ops
+                    .get(&op_id)
+                    .is_some_and(|op| op.kind == OpKind::Preflight);
+                if active {
+                    self.preflight_progress = Some((done, total));
+                    self.status_message = format!("Checking app {done} of {total}...");
+                }
+            }
+            WorkerEvent::Preflight {
+                op_id,
+                installation,
+                groups,
+                result,
+            } => {
                 self.remove_op(op_id);
                 self.preflight_running = false;
+                self.preflight_progress = None;
                 match result {
                     Ok(report) => {
+                        let actionable: HashSet<AppId> = report
+                            .actionable_apps()
+                            .iter()
+                            .map(|app| app.app_id.clone())
+                            .collect();
+                        let install_groups: Vec<(RemoteName, Vec<AppId>)> = groups
+                            .into_iter()
+                            .map(|(remote, ids)| {
+                                (
+                                    remote,
+                                    ids.into_iter()
+                                        .filter(|id| actionable.contains(id))
+                                        .collect::<Vec<_>>(),
+                                )
+                            })
+                            .filter(|(_, ids)| !ids.is_empty())
+                            .collect();
                         self.status_message = "Preflight complete. Review the report.".to_owned();
-                        self.preflight_modal = Some(PreflightModal { report });
+                        self.preflight_modal = Some(PreflightModal {
+                            installation,
+                            groups: install_groups,
+                            report,
+                            critical_ack: HashSet::new(),
+                        });
                     }
                     Err(message) => {
                         self.error = Some(format!("Preflight failed: {message}"));
@@ -914,7 +1330,8 @@ impl FbiApp {
                 }
                 if cancelled {
                     self.append_log("── Operation cancelled ──".to_owned());
-                    self.status_message = "Operation cancelled.".to_owned();
+                    self.status_message =
+                        "Operation cancelled. Some items may have completed.".to_owned();
                 } else if timed_out {
                     self.append_log("── Operation timed out ──".to_owned());
                     self.error = Some(format!("{} timed out.", kind.label()));
@@ -998,7 +1415,27 @@ impl FbiApp {
         }
     }
 
-    fn visible_indices(&self, installed_ids: &HashSet<AppId>) -> Vec<usize> {
+    fn visible_indices(&mut self, installed_ids: &HashSet<AppId>) -> Vec<usize> {
+        let mut installed_ids_sorted: Vec<&str> =
+            installed_ids.iter().map(|id| id.as_str()).collect();
+        installed_ids_sorted.sort_unstable();
+        let mut installed_hash = std::collections::hash_map::DefaultHasher::new();
+        std::hash::Hash::hash(&installed_ids_sorted, &mut installed_hash);
+        let key = VisibleKey {
+            query: self.query.clone(),
+            category: self.category_filter.clone(),
+            status: self.status_filter,
+            remote: self.settings.remote.clone(),
+            all_remotes: self.settings.catalog_all_remotes,
+            generation: self.catalog_generation,
+            installed_hash: std::hash::Hasher::finish(&installed_hash),
+            updates_len: self.updates.len(),
+            sort: self.catalog_sort,
+            selection: self.selection.clone(),
+        };
+        if self.visible_key.as_ref() == Some(&key) {
+            return self.visible_cache.clone();
+        }
         let mut indices: Vec<usize> = self
             .catalog
             .iter()
@@ -1007,7 +1444,12 @@ impl FbiApp {
                 StatusFilter::All => true,
                 StatusFilter::Installed => installed_ids.contains(&app.app_id),
                 StatusFilter::NotInstalled => !installed_ids.contains(&app.app_id),
-                StatusFilter::Selected => self.selection.contains(&app.app_id),
+                StatusFilter::Selected => self.selection.contains(&SelectedApp::new(
+                    app.remote
+                        .clone()
+                        .unwrap_or_else(|| self.settings.remote.clone()),
+                    app.app_id.clone(),
+                )),
             })
             .filter(|(_, app)| match self.category_filter.as_deref() {
                 Some("Other") => app.category.is_none(),
@@ -1038,9 +1480,7 @@ impl FbiApp {
                     },
                     CatalogSort::Status => {
                         let installed = installed_ids.contains(&app.app_id);
-                        let has_update = self
-                            .updates
-                            .contains_key(&(installation.clone(), app.app_id.clone()));
+                        let has_update = self.has_update(&installation, &app.app_id);
                         match (installed, has_update) {
                             (true, true) => "2".to_owned(),
                             (true, false) => "1".to_owned(),
@@ -1053,12 +1493,22 @@ impl FbiApp {
             let order = if asc { order } else { order.reverse() };
             order.then_with(|| app_a.app_id.as_str().cmp(app_b.app_id.as_str()))
         });
+        self.visible_key = Some(key);
+        self.visible_cache = indices.clone();
         indices
     }
 
     fn apply_theme(&mut self, ctx: &egui::Context) {
         let dark = match self.settings.theme {
-            ThemePref::System => self.system_dark,
+            ThemePref::System => {
+                // G6: poll the desktop theme so live changes are followed.
+                if self.last_theme_check.elapsed() >= Duration::from_secs(3) {
+                    self.last_theme_check = Instant::now();
+                    self.system_dark = matches!(dark_light::detect(), Ok(dark_light::Mode::Dark));
+                }
+                ctx.request_repaint_after(Duration::from_secs(3));
+                self.system_dark
+            }
             ThemePref::Light => false,
             ThemePref::Dark => true,
         };
@@ -1072,11 +1522,25 @@ impl FbiApp {
         }
     }
 
+    fn dialog_open(&self) -> bool {
+        self.preflight_modal.is_some()
+            || self.confirm_modal.is_some()
+            || self.pending_open_url.is_some()
+            || self.close_confirm
+            || self.pending_flatpakref.is_some()
+            || self.show_help
+            || self.show_shortcuts
+            || self.show_options
+            || self.show_about
+            || self.screenshot_viewer.is_some()
+    }
+
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        let (f5, ctrl_f, ctrl_d, ctrl_enter, ctrl_k, f1, esc, space) = ctx.input(|i| {
+        let (f5, ctrl_a, ctrl_f, ctrl_d, ctrl_enter, ctrl_k, f1, esc, space) = ctx.input(|i| {
             let ctrl = i.modifiers.command || i.modifiers.ctrl;
             (
                 i.key_pressed(egui::Key::F5),
+                ctrl && i.key_pressed(egui::Key::A),
                 ctrl && i.key_pressed(egui::Key::F),
                 ctrl && i.key_pressed(egui::Key::D),
                 ctrl && i.key_pressed(egui::Key::Enter),
@@ -1094,14 +1558,35 @@ impl FbiApp {
             self.tab = Tab::Catalog;
             ctx.memory_mut(|memory| memory.request_focus(egui::Id::unique("search")));
         }
+        // G2: Ctrl+A selects visible apps when no text field has focus.
+        if ctrl_a && self.tab == Tab::Catalog && ctx.memory(|m| m.focused().is_none()) {
+            let installed_ids: HashSet<AppId> = self
+                .installed
+                .iter()
+                .map(|row| row.app_id.clone())
+                .collect();
+            let visible = self.visible_indices(&installed_ids);
+            for index in visible {
+                if let Some(app) = self.catalog.get(index) {
+                    let key = self.selection_key(app);
+                    self.selection.insert(key);
+                }
+            }
+        }
         if ctrl_d {
             if self.tab == Tab::Catalog {
+                // G3: keep a one-step undo snapshot.
+                self.last_cleared_selection = self.selection.iter().cloned().collect();
                 self.selection.clear();
+                if !self.last_cleared_selection.is_empty() {
+                    self.status_message =
+                        "Selection cleared. Use Undo in the sidebar to restore it.".to_owned();
+                }
             } else {
                 self.selected_installed.clear();
             }
         }
-        if ctrl_enter {
+        if ctrl_enter && !self.dialog_open() {
             self.request_preflight();
         }
         if ctrl_k {
@@ -1135,9 +1620,14 @@ impl FbiApp {
             && ctx.memory(|m| m.focused().is_none())
             && self.tab == Tab::Catalog
             && let Some(app_id) = self.detail_app.clone()
-            && !self.selection.remove(&app_id)
+            && let Some(key) = self
+                .catalog
+                .iter()
+                .find(|app| app.app_id == app_id)
+                .map(|app| self.selection_key(app))
+            && !self.selection.remove(&key)
         {
-            self.selection.insert(app_id);
+            self.selection.insert(key);
         }
     }
 
@@ -1189,17 +1679,17 @@ impl FbiApp {
                     }
                     if ui
                         .add_enabled(!self.transaction_busy(), egui::Button::new("Update All"))
-                        .on_hover_text("Update every installed app in the selected scope")
+                        .on_hover_text("Update every installed app and runtime in the selected scope")
                         .clicked()
                     {
+                        let installation = self.installation();
+                        let mut lines = vec![format!(
+                            "Update all installed apps and runtimes in the {installation} installation?"
+                        )];
+                        lines.extend(self.update_all_lines(&installation));
                         self.confirm_modal = Some(ConfirmState {
-                            kind: ConfirmKind::UpdateAll {
-                                installation: self.installation(),
-                            },
-                            lines: vec![format!(
-                                "Update all installed apps in the {} installation?",
-                                self.installation()
-                            )],
+                            kind: ConfirmKind::UpdateAll { installation },
+                            lines,
                         });
                     }
                     if ui
@@ -1232,73 +1722,108 @@ impl FbiApp {
 
     fn sidebar(&mut self, ui: &mut egui::Ui, visible: &[usize]) {
         egui::Panel::left("sidebar")
-            .resizable(false)
-            .exact_size(232.0)
+            .resizable(true)
+            .default_size(232.0)
             .show(ui, |ui| {
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.label("Scope");
-                    let previous_scope = self.settings.scope;
-                    egui::ComboBox::from_id_salt("scope_select")
-                        .selected_text(match self.settings.scope {
-                            Scope::User => "User (no password)",
-                            Scope::System => "System (admin login)",
-                        })
-                        .width(150.0)
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut self.settings.scope,
-                                Scope::User,
-                                "User (no password)",
-                            );
-                            ui.selectable_value(
-                                &mut self.settings.scope,
-                                Scope::System,
-                                "System (admin login)",
-                            );
-                        })
-                        .response
-                        .on_hover_text(
-                            "User scope installs for your account and needs no password. \
-                             System scope installs for all users and may open an admin login dialog.",
-                        );
-                    if self.settings.scope != previous_scope {
-                        self.save_settings();
-                        self.refresh_appstream_dir();
-                        self.refresh_catalog();
-                        self.refresh_installed();
-                        self.refresh_remotes();
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Remote");
-                    let previous_remote = self.settings.remote.clone();
-                    let mut remote_choices: Vec<RemoteName> =
-                        self.remotes.iter().map(|remote| remote.name.clone()).collect();
-                    if !remote_choices.contains(&previous_remote) {
-                        remote_choices.insert(0, previous_remote.clone());
-                    }
-                    egui::ComboBox::from_id_salt("remote_select")
-                        .selected_text(previous_remote.as_str())
-                        .width(150.0)
-                        .show_ui(ui, |ui| {
-                            for name in &remote_choices {
+                let selectors_enabled = !self.preflight_running;
+                ui.add_enabled_ui(selectors_enabled, |ui| {
+                    ui.horizontal(|ui| {
+                        let previous_scope = self.settings.scope;
+                        egui::ComboBox::new("scope_select", "Scope")
+                            .selected_text(match self.settings.scope {
+                                Scope::User => "User (no password)",
+                                Scope::System => "System (may ask password)",
+                            })
+                            .width(150.0)
+                            .show_ui(ui, |ui| {
                                 ui.selectable_value(
-                                    &mut self.settings.remote,
-                                    name.clone(),
-                                    name.as_str(),
+                                    &mut self.settings.scope,
+                                    Scope::User,
+                                    "User (no password)",
                                 );
+                                ui.selectable_value(
+                                    &mut self.settings.scope,
+                                    Scope::System,
+                                    "System (may ask password)",
+                                );
+                            })
+                            .response
+                            .on_hover_text(
+                                "User scope installs for your account and needs no password. \
+                                 System scope installs for all users and may ask for an \
+                                 administrator password.",
+                            );
+                        if self.settings.scope != previous_scope {
+                            self.save_settings();
+                            self.refresh_appstream_dir();
+                            self.load_catalog_cache_for_current();
+                            self.refresh_catalog();
+                            self.refresh_installed();
+                            self.refresh_remotes();
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        let previous_remote = self.settings.remote.clone();
+                        let mut remote_choices: Vec<RemoteName> = self
+                            .remotes
+                            .iter()
+                            .map(|remote| remote.name.clone())
+                            .collect();
+                        if !remote_choices.contains(&previous_remote) {
+                            remote_choices.insert(0, previous_remote.clone());
+                        }
+                        egui::ComboBox::new("remote_select", "Remote")
+                            .selected_text(previous_remote.as_str())
+                            .width(150.0)
+                            .show_ui(ui, |ui| {
+                                for name in &remote_choices {
+                                    ui.selectable_value(
+                                        &mut self.settings.remote,
+                                        name.clone(),
+                                        name.as_str(),
+                                    );
+                                }
+                            });
+                        if self.remotes_loading {
+                            ui.spinner();
+                        }
+                        if self.settings.remote != previous_remote {
+                            self.save_settings();
+                            if !self.selection.is_empty() {
+                                self.selection.clear();
+                                self.status_message =
+                                    "Selection cleared because the remote changed.".to_owned();
                             }
-                        });
-                    if self.remotes_loading {
-                        ui.spinner();
-                    }
-                    if self.settings.remote != previous_remote {
-                        self.save_settings();
-                        self.refresh_appstream_dir();
-                        self.refresh_catalog();
-                        self.refresh_installed();
-                    }
+                            self.refresh_appstream_dir();
+                            self.load_catalog_cache_for_current();
+                            self.refresh_catalog();
+                            self.refresh_installed();
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        let previous_all = self.settings.catalog_all_remotes;
+                        ui.checkbox(&mut self.settings.catalog_all_remotes, "All remotes")
+                            .on_hover_text(
+                                "Load the catalog from every configured remote. Apps are \
+                                 installed in one batch per remote.",
+                            );
+                        if self.settings.catalog_all_remotes != previous_all {
+                            self.save_settings();
+                            if !self.selection.is_empty() {
+                                self.last_cleared_selection =
+                                    self.selection.iter().cloned().collect();
+                                self.selection.clear();
+                                self.status_message = "Selection cleared because the catalog \
+                                 scope changed."
+                                    .to_owned();
+                            }
+                            self.refresh_appstream_dir();
+                            self.load_catalog_cache_for_current();
+                            self.refresh_catalog();
+                            self.refresh_installed();
+                        }
+                    });
                 });
                 ui.separator();
 
@@ -1309,8 +1834,7 @@ impl FbiApp {
                         .desired_width(f32::INFINITY),
                 );
                 ui.horizontal(|ui| {
-                    ui.label("Status");
-                    egui::ComboBox::from_id_salt("status_select")
+                    egui::ComboBox::new("status_select", "Status")
                         .selected_text(match self.status_filter {
                             StatusFilter::All => "All",
                             StatusFilter::Installed => "Installed",
@@ -1338,9 +1862,8 @@ impl FbiApp {
                         });
                 });
                 ui.horizontal(|ui| {
-                    ui.label("Category");
                     let cats = categories(&self.catalog);
-                    egui::ComboBox::from_id_salt("category_select")
+                    egui::ComboBox::new("category_select", "Category")
                         .selected_text(
                             self.category_filter
                                 .as_deref()
@@ -1386,16 +1909,53 @@ impl FbiApp {
                 );
                 ui.horizontal(|ui| {
                     if ui.button("Select visible").clicked() {
+                        let mut add: Vec<SelectedApp> = Vec::new();
+                        let mut seen: BTreeSet<SelectedApp> = self.selection.clone();
                         for index in visible {
                             if let Some(app) = self.catalog.get(*index) {
-                                self.selection.insert(app.app_id.clone());
+                                let key = self.selection_key(app);
+                                if seen.insert(key.clone()) {
+                                    add.push(key);
+                                }
+                            }
+                        }
+                        let total = self.selection.len() + add.len();
+                        if total > LARGE_SELECTION_THRESHOLD {
+                            // G3: confirm large selections before changing the batch.
+                            self.confirm_modal = Some(ConfirmState {
+                                kind: ConfirmKind::SelectMany { add },
+                                lines: vec![
+                                    format!("Add {total} app(s) to the selection?"),
+                                    format!(
+                                        "A batch larger than {} app(s) cannot be installed \
+                                         in one Flatpak transaction; use smaller batches.",
+                                        fbi_flatpak::MAX_BATCH
+                                    ),
+                                    "You can review and remove apps in Selection.".to_owned(),
+                                ],
+                            });
+                        } else {
+                            for key in add {
+                                self.selection.insert(key);
                             }
                         }
                     }
                     if ui.button("Clear").on_hover_text("Ctrl+D").clicked() {
+                        self.last_cleared_selection = self.selection.iter().cloned().collect();
                         self.selection.clear();
                     }
+                    if !self.last_cleared_selection.is_empty() && ui.button("Undo").clicked() {
+                        for app in self.last_cleared_selection.drain(..) {
+                            self.selection.insert(app);
+                        }
+                    }
                 });
+                if ui
+                    .button(format!("Selection ({})...", self.selection.len()))
+                    .clicked()
+                {
+                    self.selection_drawer = true;
+                }
                 ui.add_space(4.0);
                 let install_label = format!("Install ({})", self.selection.len());
                 if ui
@@ -1438,12 +1998,17 @@ impl FbiApp {
 
     fn central(&mut self, ui: &mut egui::Ui, visible: &[usize], installed_ids: &HashSet<AppId>) {
         egui::CentralPanel::default().show(ui, |ui| {
+            let dark = ui.visuals().dark_mode;
             if let Some(info) = self.update_available.clone() {
                 let mut open_url = false;
                 let mut copy_url = false;
                 let mut dismiss = false;
                 egui::Frame::new()
-                    .fill(egui::Color32::from_rgb(24, 68, 120))
+                    .fill(if dark {
+                        egui::Color32::from_rgb(24, 68, 120)
+                    } else {
+                        egui::Color32::from_rgb(210, 228, 248)
+                    })
                     .inner_margin(8.0)
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -1452,7 +2017,11 @@ impl FbiApp {
                                     "Update available: v{} (you have v{}).",
                                     info.latest, info.current
                                 ))
-                                .color(egui::Color32::WHITE)
+                                .color(if dark {
+                                    egui::Color32::WHITE
+                                } else {
+                                    egui::Color32::from_rgb(10, 40, 80)
+                                })
                                 .strong(),
                             );
                             ui.with_layout(
@@ -1471,10 +2040,11 @@ impl FbiApp {
                             );
                         });
                     });
-                if open_url && open::that(&info.url).is_err() {
-                    copy_url = true;
-                    self.status_message =
-                        "Could not open a browser. The release link was copied.".to_owned();
+                if open_url {
+                    self.pending_open_url = Some(PendingOpen {
+                        url: info.url.clone(),
+                        label: "release",
+                    });
                 }
                 if copy_url {
                     ui.ctx().copy_text(info.url.clone());
@@ -1487,11 +2057,19 @@ impl FbiApp {
             let mut repair_requested = false;
             if let Some(error) = self.error.clone() {
                 egui::Frame::new()
-                    .fill(egui::Color32::from_rgb(90, 30, 30))
+                    .fill(if dark {
+                        egui::Color32::from_rgb(90, 30, 30)
+                    } else {
+                        egui::Color32::from_rgb(252, 222, 222)
+                    })
                     .inner_margin(8.0)
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new(error).color(egui::Color32::WHITE));
+                            ui.label(egui::RichText::new(error).color(if dark {
+                                egui::Color32::WHITE
+                            } else {
+                                egui::Color32::from_rgb(110, 10, 20)
+                            }));
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
@@ -1517,12 +2095,17 @@ impl FbiApp {
                     },
                     lines: vec![
                         format!(
-                            "Remove and re-add the '{}' remote in the {} installation?",
+                            "Repair the '{}' remote in the {} installation?",
                             self.settings.remote,
                             self.installation()
                         ),
-                        "Installed apps stay. AppStream metadata will be downloaded again. \
-                         System scope may open an admin login dialog."
+                        "The app first retries the AppStream refresh. If that fails and the \
+                         remote is a built-in remote with its standard URL, the app downloads \
+                         its signing key over HTTPS and updates the remote in place. The remote \
+                         is never removed first. Custom remotes are left unchanged and get \
+                         manual steps."
+                            .to_owned(),
+                        "Installed apps stay. System scope may ask for an administrator password."
                             .to_owned(),
                     ],
                 });
@@ -1564,7 +2147,7 @@ impl FbiApp {
                         )
                         .on_hover_text(
                             "Add Flathub for the selected scope. User scope needs no password. \
-                             System scope opens an admin login dialog.",
+                             System scope may ask for an administrator password.",
                         )
                         .clicked()
                     {
@@ -1609,18 +2192,27 @@ impl FbiApp {
         let mut sort = self.catalog_sort;
         let icon_dir = self.appstream_dir.clone();
         let catalog = &self.catalog;
-        let updates = &self.updates;
         let installation = self.installation();
+        let updated_apps: HashSet<AppId> = self
+            .updates
+            .keys()
+            .filter(|(inst, _)| inst == &installation)
+            .map(|(_, reference)| reference.app_id.clone())
+            .collect();
+        let mut icon_cache = std::mem::take(&mut self.icon_cache);
+        let ctx = ui.ctx().clone();
+        let fallback_remote = self.settings.remote.clone();
         TableBuilder::new(ui)
             .striped(true)
             .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
             .column(Column::exact(30.0))
-            .column(Column::initial(195.0).at_least(120.0).clip(true))
-            .column(Column::initial(110.0).at_least(80.0).clip(true))
-            .column(Column::initial(185.0).at_least(120.0).clip(true))
+            .column(Column::initial(180.0).at_least(120.0).clip(true))
+            .column(Column::initial(100.0).at_least(80.0).clip(true))
+            .column(Column::initial(170.0).at_least(110.0).clip(true))
             .column(Column::remainder().at_least(120.0).clip(true))
-            .column(Column::exact(86.0))
-            .column(Column::exact(120.0))
+            .column(Column::exact(80.0))
+            .column(Column::exact(110.0))
+            .column(Column::exact(92.0))
             .header(22.0, |mut header| {
                 header.col(|ui| {
                     ui.label("");
@@ -1655,6 +2247,9 @@ impl FbiApp {
                         sort = next;
                     }
                 });
+                header.col(|ui| {
+                    ui.label("Remote");
+                });
             })
             .body(|body| {
                 body.rows(22.0, visible.len(), |mut row| {
@@ -1664,13 +2259,30 @@ impl FbiApp {
                     let Some(app) = catalog.get(index) else {
                         return;
                     };
+                    let key = SelectedApp::new(
+                        app.remote
+                            .clone()
+                            .unwrap_or_else(|| fallback_remote.clone()),
+                        app.app_id.clone(),
+                    );
                     row.col(|ui| {
-                        let mut checked = selection.contains(&app.app_id);
-                        if ui.checkbox(&mut checked, "").changed() {
+                        let mut checked = selection.contains(&key);
+                        let response = ui
+                            .checkbox(&mut checked, "")
+                            .on_hover_text(format!("Select {}", app.app_id));
+                        response.widget_info(|| {
+                            egui::WidgetInfo::selected(
+                                egui::Role::CheckBox,
+                                true,
+                                checked,
+                                format!("Select {}", app.name),
+                            )
+                        });
+                        if response.changed() {
                             if checked {
-                                selection.insert(app.app_id.clone());
+                                selection.insert(key.clone());
                             } else {
-                                selection.remove(&app.app_id);
+                                selection.remove(&key);
                             }
                         }
                     });
@@ -1679,16 +2291,11 @@ impl FbiApp {
                             let mut shown = false;
                             if let Some(icon_rel) = &app.icon
                                 && let Some(dir) = &icon_dir
+                                && let Some(texture) =
+                                    load_icon_texture(&ctx, &mut icon_cache, dir, icon_rel)
                             {
-                                let path = dir.join(icon_rel);
-                                if path.is_file() {
-                                    let uri = format!("file://{}", path.display());
-                                    ui.add(
-                                        egui::Image::new(uri)
-                                            .fit_to_exact_size(egui::vec2(18.0, 18.0)),
-                                    );
-                                    shown = true;
-                                }
+                                ui.add(egui::Image::new((texture.id(), egui::vec2(18.0, 18.0))));
+                                shown = true;
                             }
                             if !shown {
                                 ui.add_space(18.0);
@@ -1721,7 +2328,7 @@ impl FbiApp {
                     });
                     row.col(|ui| {
                         let label = if installed_ids.contains(&app.app_id) {
-                            if updates.contains_key(&(installation.clone(), app.app_id.clone())) {
+                            if updated_apps.contains(&app.app_id) {
                                 "Installed (update)"
                             } else {
                                 "Installed"
@@ -1731,11 +2338,15 @@ impl FbiApp {
                         };
                         ui.label(label);
                     });
+                    row.col(|ui| {
+                        ui.label(app.remote.as_ref().unwrap_or(&fallback_remote).as_str());
+                    });
                 });
             });
         self.selection = selection;
         self.detail_app = detail;
         self.catalog_sort = sort;
+        self.icon_cache = icon_cache;
     }
 
     fn installed_view(&mut self, ui: &mut egui::Ui) {
@@ -1762,7 +2373,7 @@ impl FbiApp {
             if self.settings.show_runtimes != previous_show {
                 self.save_settings();
             }
-            let selected_updates: Vec<(Installation, AppId)> = self
+            let selected_updates: Vec<(Installation, FullRef)> = self
                 .selected_installed
                 .iter()
                 .filter(|key| self.updates.contains_key(*key))
@@ -1774,23 +2385,26 @@ impl FbiApp {
                     !selected_updates.is_empty() && !self.transaction_busy(),
                     egui::Button::new(update_label),
                 )
-                .on_hover_text("Update only the selected apps that have an update")
+                .on_hover_text("Update only the selected refs that have an update")
                 .clicked()
             {
-                let mut groups: BTreeMap<Installation, Vec<AppId>> = BTreeMap::new();
+                let mut groups: BTreeMap<Installation, Vec<FullRef>> = BTreeMap::new();
                 let mut lines = Vec::new();
-                for (installation, app_id) in &selected_updates {
+                for (installation, reference) in &selected_updates {
                     groups
                         .entry(installation.clone())
                         .or_default()
-                        .push(app_id.clone());
+                        .push(reference.clone());
                     let version = self
                         .updates
-                        .get(&(installation.clone(), app_id.clone()))
+                        .get(&(installation.clone(), reference.clone()))
                         .and_then(|value| value.clone());
+                    let reference_text = reference.to_ref_string();
                     lines.push(match version {
-                        Some(version) => format!("{app_id} ({installation}) -> v{version}"),
-                        None => format!("{app_id} ({installation}) -> update available"),
+                        Some(version) => {
+                            format!("{reference_text} ({installation}) -> v{version}")
+                        }
+                        None => format!("{reference_text} ({installation}) -> update available"),
                     });
                 }
                 self.confirm_modal = Some(ConfirmState {
@@ -1808,18 +2422,30 @@ impl FbiApp {
                 )
                 .clicked()
             {
-                let mut groups: BTreeMap<Installation, Vec<AppId>> = BTreeMap::new();
+                let mut groups: BTreeMap<Installation, Vec<FullRef>> = BTreeMap::new();
                 let mut lines = Vec::new();
-                for (installation, app_id) in &self.selected_installed {
+                let mut removes_runtime_or_extension = false;
+                for (installation, reference) in &self.selected_installed {
                     groups
                         .entry(installation.clone())
                         .or_default()
-                        .push(app_id.clone());
-                    lines.push(format!("{app_id}  ({installation})"));
+                        .push(reference.clone());
+                    lines.push(format!("{}  ({installation})", reference.to_ref_string()));
+                    if reference.kind == RefKind::Runtime
+                        || is_extension_id(reference.app_id.as_str())
+                    {
+                        removes_runtime_or_extension = true;
+                    }
                 }
-                lines.push(
-                    "App data is kept. Uninstall removes only the selected app refs.".to_owned(),
-                );
+                if removes_runtime_or_extension {
+                    lines.push(
+                        "Warning: this selection includes runtimes or extensions. Apps that \
+                         need them may stop working or lose translations or debug information."
+                            .to_owned(),
+                    );
+                }
+                lines
+                    .push("App data is kept. Uninstall removes only the selected refs.".to_owned());
                 self.confirm_modal = Some(ConfirmState {
                     kind: ConfirmKind::Uninstall {
                         groups: groups.into_iter().collect(),
@@ -1877,14 +2503,13 @@ impl FbiApp {
                     InstalledSort::AppId => row.app_id.as_str().to_lowercase(),
                     InstalledSort::Version => row.version.to_lowercase(),
                     InstalledSort::Update => {
-                        if row.kind == RefKind::App {
-                            match updates.get(&(row.installation.clone(), row.app_id.clone())) {
-                                Some(Some(version)) => format!("0{version}"),
-                                Some(None) => "1".to_owned(),
-                                None => "2".to_owned(),
-                            }
-                        } else {
-                            "2".to_owned()
+                        let key = FullRef::from_installed(row)
+                            .ok()
+                            .map(|reference| (row.installation.clone(), reference));
+                        match key.as_ref().and_then(|key| updates.get(key)) {
+                            Some(Some(version)) => format!("0{version}"),
+                            Some(None) => "1".to_owned(),
+                            None => "2".to_owned(),
                         }
                     }
                     InstalledSort::Kind => row.kind.label().to_lowercase(),
@@ -1918,6 +2543,8 @@ impl FbiApp {
         let catalog = &self.catalog;
         let mut selected = std::mem::take(&mut self.selected_installed);
         let mut sort = self.installed_sort;
+        let mut icon_cache = std::mem::take(&mut self.icon_cache);
+        let ctx = ui.ctx().clone();
         TableBuilder::new(ui)
             .striped(true)
             .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
@@ -1962,15 +2589,32 @@ impl FbiApp {
                     let Some(entry) = rows.get(row.index()) else {
                         return;
                     };
-                    let key = (entry.installation.clone(), entry.app_id.clone());
+                    let key = FullRef::from_installed(entry)
+                        .ok()
+                        .map(|reference| (entry.installation.clone(), reference));
                     row.col(|ui| {
-                        let mut checked = selected.contains(&key);
-                        if ui.checkbox(&mut checked, "").changed() {
-                            if checked {
-                                selected.insert(key.clone());
-                            } else {
-                                selected.remove(&key);
+                        if let Some(key) = &key {
+                            let mut checked = selected.contains(key);
+                            let response = ui
+                                .checkbox(&mut checked, "")
+                                .on_hover_text(format!("Select {}", entry.app_id.as_str()));
+                            response.widget_info(|| {
+                                egui::WidgetInfo::selected(
+                                    egui::Role::CheckBox,
+                                    true,
+                                    checked,
+                                    format!("Select {}", entry.app_id.as_str()),
+                                )
+                            });
+                            if response.changed() {
+                                if checked {
+                                    selected.insert(key.clone());
+                                } else {
+                                    selected.remove(key);
+                                }
                             }
+                        } else {
+                            ui.add_enabled(false, egui::Checkbox::without_text(&mut false));
                         }
                     });
                     row.col(|ui| {
@@ -1981,16 +2625,11 @@ impl FbiApp {
                                 .find(|app| app.app_id == entry.app_id)
                                 .and_then(|app| app.icon.as_ref())
                                 && let Some(dir) = &icon_dir
+                                && let Some(texture) =
+                                    load_icon_texture(&ctx, &mut icon_cache, dir, icon_rel)
                             {
-                                let path = dir.join(icon_rel);
-                                if path.is_file() {
-                                    let uri = format!("file://{}", path.display());
-                                    ui.add(
-                                        egui::Image::new(uri)
-                                            .fit_to_exact_size(egui::vec2(18.0, 18.0)),
-                                    );
-                                    shown = true;
-                                }
+                                ui.add(egui::Image::new((texture.id(), egui::vec2(18.0, 18.0))));
+                                shown = true;
                             }
                             if !shown {
                                 ui.add_space(18.0);
@@ -2005,8 +2644,8 @@ impl FbiApp {
                         ui.label(&entry.version);
                     });
                     row.col(|ui| {
-                        if entry.kind == RefKind::App
-                            && let Some(update) = updates.get(&key)
+                        if let Some(key) = &key
+                            && let Some(update) = updates.get(key)
                         {
                             ui.label(match update {
                                 Some(version) => format!("v{version}"),
@@ -2033,6 +2672,7 @@ impl FbiApp {
             });
         self.selected_installed = selected;
         self.installed_sort = sort;
+        self.icon_cache = icon_cache;
     }
 
     fn detail_panel(&mut self, ui: &mut egui::Ui) {
@@ -2051,11 +2691,10 @@ impl FbiApp {
             .any(|row| row.app_id == app_id && row.installation == installation);
         let mut close = false;
         let mut toggle = false;
-        let mut open_url: Option<String> = None;
         let mut viewer: Option<ScreenshotViewer> = None;
         egui::Panel::right("detail_panel")
-            .resizable(false)
-            .exact_size(280.0)
+            .resizable(true)
+            .default_size(280.0)
             .show(ui, |ui| {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
@@ -2097,9 +2736,7 @@ impl FbiApp {
                             "Not installed in this scope"
                         });
                         if installed_here
-                            && let Some(update) = self
-                                .updates
-                                .get(&(installation.clone(), app.app_id.clone()))
+                            && let Some(update) = self.update_for_app(&installation, &app.app_id)
                         {
                             match update {
                                 Some(version) => {
@@ -2110,10 +2747,18 @@ impl FbiApp {
                                 }
                             }
                         }
-                        if let Some(homepage) = &app.homepage
-                            && ui.button("Open website").on_hover_text(homepage).clicked()
-                        {
-                            open_url = Some(homepage.clone());
+                        if let Some(homepage) = &app.homepage {
+                            ui.label(format!("Website: {homepage}"));
+                            if ui
+                                .button("Open website")
+                                .on_hover_text("Show the full URL before opening")
+                                .clicked()
+                            {
+                                self.pending_open_url = Some(PendingOpen {
+                                    url: homepage.clone(),
+                                    label: "website",
+                                });
+                            }
                         }
                         ui.separator();
                         ui.label("Summary");
@@ -2130,6 +2775,22 @@ impl FbiApp {
                             ui.separator();
                             ui.label(egui::RichText::new("Screenshots").strong());
                             for index in 0..app.screenshots.len() {
+                                if let Some(ScreenshotState::Ready { texture, size }) =
+                                    self.screenshot_cache.get(&app.screenshots[index])
+                                {
+                                    let width = size[0].max(1) as f32;
+                                    let scale = (110.0 / width).min(1.0);
+                                    ui.add(
+                                        egui::Image::new((
+                                            texture.id(),
+                                            egui::vec2(
+                                                width * scale,
+                                                size[1].max(1) as f32 * scale,
+                                            ),
+                                        ))
+                                        .sense(egui::Sense::hover()),
+                                    );
+                                }
                                 if ui
                                     .button(format!("View screenshot {}", index + 1))
                                     .on_hover_text(&app.screenshots[index])
@@ -2145,7 +2806,12 @@ impl FbiApp {
                             }
                         }
                         ui.add_space(8.0);
-                        let selected = self.selection.contains(&app.app_id);
+                        let selected = self.selection.contains(&SelectedApp::new(
+                            app.remote
+                                .clone()
+                                .unwrap_or_else(|| self.settings.remote.clone()),
+                            app.app_id.clone(),
+                        ));
                         if ui
                             .button(if selected {
                                 "Remove from selection"
@@ -2168,32 +2834,49 @@ impl FbiApp {
         if let Some(viewer) = viewer {
             self.screenshot_viewer = Some(viewer);
         }
-        if let Some(url) = open_url
-            && open::that(&url).is_err()
-        {
-            ui.ctx().copy_text(url);
-            self.status_message = "Could not open a browser. The link was copied.".to_owned();
-        }
-        if toggle && !self.selection.remove(&app_id) {
-            self.selection.insert(app_id);
+        if toggle {
+            let remote = self
+                .catalog
+                .iter()
+                .find(|app| app.app_id == app_id)
+                .and_then(|app| app.remote.clone())
+                .unwrap_or_else(|| self.settings.remote.clone());
+            let key = SelectedApp::new(remote, app_id);
+            if !self.selection.remove(&key) {
+                self.selection.insert(key);
+            }
         }
     }
 
     fn ensure_screenshot(&mut self, ctx: &egui::Context, url: &str) {
         if !self.screenshot_cache.contains_key(url) {
-            if !(url.starts_with("https://") || url.starts_with("http://")) {
+            if !url.starts_with("https://") {
                 self.screenshot_cache.insert(
                     url.to_owned(),
-                    ScreenshotState::Failed("Unsupported image link.".to_owned()),
+                    ScreenshotState::Failed("Only HTTPS image links are allowed.".to_owned()),
                 );
                 return;
             }
+            let texture_limit = ctx.input(|i| i.max_texture_side) as u32;
+            let max_side = if texture_limit == 0 {
+                MAX_SCREENSHOT_TEXTURE_SIDE
+            } else {
+                texture_limit.min(MAX_SCREENSHOT_TEXTURE_SIDE)
+            };
             let (tx, rx) = std::sync::mpsc::channel();
             self.screenshot_cache
                 .insert(url.to_owned(), ScreenshotState::Loading(rx));
+            self.screenshot_order.push_back(url.to_owned());
+            while self.screenshot_order.len() > SCREENSHOT_CACHE_CAPACITY {
+                if let Some(oldest) = self.screenshot_order.pop_front() {
+                    self.screenshot_cache.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
             let url_owned = url.to_owned();
             std::thread::spawn(move || {
-                let _ = tx.send(fetch_screenshot_bytes(&url_owned));
+                let _ = tx.send(fetch_and_decode_screenshot(&url_owned, max_side));
             });
         }
         let Some(state) = self.screenshot_cache.get_mut(url) else {
@@ -2214,32 +2897,21 @@ impl FbiApp {
         };
         if let Some(result) = received {
             *state = match result {
-                Ok(bytes) => match image::load_from_memory(&bytes) {
-                    Ok(image) => {
-                        let rgba = image.to_rgba8();
-                        let (width, height) = (rgba.width() as usize, rgba.height() as usize);
-                        if width == 0 || height == 0 || width > 10_000 || height > 10_000 {
-                            ScreenshotState::Failed("The image has an unsupported size.".to_owned())
-                        } else {
-                            let color = egui::ColorImage::from_rgba_unmultiplied(
-                                [width, height],
-                                rgba.as_raw(),
-                            );
-                            let texture = ctx.load_texture(
-                                format!("screenshot:{url}"),
-                                color,
-                                egui::TextureOptions::LINEAR,
-                            );
-                            ScreenshotState::Ready {
-                                texture,
-                                size: [width, height],
-                            }
-                        }
+                Ok(decoded) => {
+                    let color = egui::ColorImage::from_rgba_unmultiplied(
+                        [decoded.width, decoded.height],
+                        &decoded.rgba,
+                    );
+                    let texture = ctx.load_texture(
+                        format!("screenshot:{url}"),
+                        color,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    ScreenshotState::Ready {
+                        texture,
+                        size: [decoded.width, decoded.height],
                     }
-                    Err(error) => {
-                        ScreenshotState::Failed(format!("Could not decode the image ({error})."))
-                    }
-                },
+                }
                 Err(error) => ScreenshotState::Failed(error),
             };
         }
@@ -2255,7 +2927,18 @@ impl FbiApp {
         }
         let index = viewer.index.min(viewer.urls.len() - 1);
         let url = viewer.urls[index].clone();
-        self.ensure_screenshot(ctx, &url);
+        let host = url_host(&url);
+        let remote_host = self.remote_host();
+        let images_allowed = self.settings.load_remote_images;
+        let host_trusted = host.is_some()
+            && (host == remote_host
+                || host
+                    .as_ref()
+                    .is_some_and(|host| self.image_hosts_allowed.contains(host)));
+        let mut allow_host: Option<String> = None;
+        if images_allowed && url.starts_with("https://") && host_trusted {
+            self.ensure_screenshot(ctx, &url);
+        }
         let mut open = true;
         let mut close_clicked = false;
         let mut open_url: Option<String> = None;
@@ -2283,6 +2966,27 @@ impl FbiApp {
                         }
                     });
                 });
+                // N2: images are opt-in and the host is confirmed before the
+                // first download from a host other than the remote's host.
+                if !images_allowed {
+                    ui.label(
+                        "Internet images are turned off. Turn on \"Load images from the \
+                         internet\" in Options to view screenshots in the app.",
+                    );
+                } else if !url.starts_with("https://") {
+                    ui.label("This screenshot link does not use HTTPS, so it is not loaded.");
+                } else if !host_trusted {
+                    let shown_host = host.clone().unwrap_or_else(|| "an unknown host".to_owned());
+                    ui.label(format!(
+                        "This screenshot is loaded from another host: {shown_host}"
+                    ));
+                    if ui.button(format!("Load image from {shown_host}")).clicked() {
+                        allow_host = host.clone();
+                    }
+                } else {
+                    ui.label("Screenshot URL:");
+                    ui.add(egui::Label::new(egui::RichText::new(&url).monospace()).wrap());
+                }
                 if viewer.urls.len() > 1 {
                     ui.horizontal(|ui| {
                         if ui
@@ -2328,11 +3032,14 @@ impl FbiApp {
                     None => {}
                 }
             });
-        if let Some(url) = open_url
-            && open::that(&url).is_err()
-        {
-            self.error =
-                Some("Could not open a browser. The screenshot link was not opened.".to_owned());
+        if let Some(host) = allow_host {
+            self.image_hosts_allowed.insert(host);
+        }
+        if let Some(url) = open_url {
+            self.pending_open_url = Some(PendingOpen {
+                url,
+                label: "screenshot",
+            });
         }
         if let Some(index) = next
             && let Some(viewer) = self.screenshot_viewer.as_mut()
@@ -2394,17 +3101,128 @@ impl FbiApp {
                 ui.separator();
                 ui.label("License: GPL-3.0-or-later");
                 ui.label("Catalog data and app metadata come from Flathub and AppStream.");
+                if let Some(bin) = &self.flatpak_bin_override {
+                    ui.separator();
+                    ui.label(format!("Flatpak executable (FBI_FLATPAK_BIN): {bin}"));
+                }
             });
         if let Some(url) = copy_url {
             ctx.copy_text(url.to_owned());
             self.status_message = format!("Copied {url}");
         }
         self.show_about = open;
-        if let Some(url) = open_url
-            && open::that(url).is_err()
-        {
-            ctx.copy_text(url.to_owned());
-            self.status_message = "Could not open a browser. The link was copied.".to_owned();
+        if let Some(url) = open_url {
+            self.pending_open_url = Some(PendingOpen {
+                url: url.to_owned(),
+                label: "link",
+            });
+        }
+    }
+
+    fn remote_host(&self) -> Option<String> {
+        let remote = &self.settings.remote;
+        let url = self
+            .remotes
+            .iter()
+            .find(|summary| &summary.name == remote)
+            .and_then(|summary| summary.url.as_deref())?;
+        url_host(url)
+    }
+
+    fn open_url_modal(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.pending_open_url.clone() else {
+            return;
+        };
+        let mut open = false;
+        let mut copy = false;
+        let mut cancel = false;
+        let response = egui::Modal::new(egui::Id::unique("open_url_modal")).show(ctx, |ui| {
+            ui.set_max_width(560.0);
+            ui.heading("Open external link");
+            ui.label(format!("Open this {} link in the browser?", pending.label));
+            ui.add(egui::Label::new(egui::RichText::new(&pending.url).monospace()).wrap());
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button("Open URL").clicked() {
+                    open = true;
+                }
+                if ui.button("Copy URL").clicked() {
+                    copy = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+        if response.should_close() {
+            cancel = true;
+        }
+        if open {
+            if open::that(&pending.url).is_err() {
+                ctx.copy_text(pending.url.clone());
+                self.status_message = "Could not open a browser. The link was copied.".to_owned();
+            }
+            self.pending_open_url = None;
+        } else if copy {
+            ctx.copy_text(pending.url.clone());
+            self.status_message = "Link copied.".to_owned();
+            self.pending_open_url = None;
+        } else if cancel {
+            self.pending_open_url = None;
+        }
+    }
+
+    fn close_confirm_modal(&mut self, ctx: &egui::Context) {
+        if !self.close_confirm {
+            return;
+        }
+        let mut keep_waiting = false;
+        let mut cancel_and_quit = false;
+        let response = egui::Modal::new(egui::Id::unique("close_confirm_modal")).show(ctx, |ui| {
+            ui.set_max_width(480.0);
+            ui.heading("Flatpak operation in progress");
+            ui.label(
+                "A Flatpak operation is still running. Quit now to cancel it and wait for the \
+                 process group to stop.",
+            );
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button("Keep waiting").clicked() {
+                    keep_waiting = true;
+                }
+                if ui.button("Cancel and quit").clicked() {
+                    cancel_and_quit = true;
+                }
+            });
+        });
+        if keep_waiting || response.should_close() {
+            self.close_confirm = false;
+        }
+        if cancel_and_quit {
+            self.close_confirm = false;
+            self.cancel_all();
+            self.quit_after_cancel = Some(Instant::now());
+        }
+    }
+
+    fn check_close(&mut self, ctx: &egui::Context) {
+        if self.quit_after_cancel.is_some() {
+            let active = self.transaction_busy() || !self.active_ops.is_empty();
+            let expired = self
+                .quit_after_cancel
+                .is_some_and(|started| started.elapsed() >= QUIT_CANCEL_TIMEOUT);
+            if active && !expired {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ctx.request_repaint_after(Duration::from_millis(50));
+            } else {
+                self.quit_after_cancel = None;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            return;
+        }
+        if ctx.input(|i| i.viewport().close_requested()) && self.transaction_busy() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.close_confirm = true;
         }
     }
 
@@ -2416,6 +3234,7 @@ impl FbiApp {
         let mut clear = false;
         let mut hide = false;
         let mut copy = false;
+        let mut save = false;
         egui::Panel::bottom("log_panel")
             .resizable(true)
             .default_size(170.0)
@@ -2429,18 +3248,26 @@ impl FbiApp {
                         if ui.button("Clear").clicked() {
                             clear = true;
                         }
+                        if ui.button("Save...").clicked() {
+                            save = true;
+                        }
                         if ui.button("Copy").clicked() {
                             copy = true;
                         }
                     });
                 });
                 ui.separator();
+                let line_height = ui.text_style_height(&egui::TextStyle::Monospace);
+                let log = &self.log;
+                // G5: virtualize the log with show_rows so long logs stay cheap.
                 egui::ScrollArea::vertical()
                     .stick_to_bottom(true)
                     .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        for line in &self.log {
-                            ui.monospace(truncate(line, 400));
+                    .show_rows(ui, line_height, log.len(), |ui, range| {
+                        for index in range {
+                            if let Some(line) = log.get(index) {
+                                ui.monospace(truncate(line, 400));
+                            }
                         }
                     });
             });
@@ -2450,15 +3277,66 @@ impl FbiApp {
         if clear {
             self.log.clear();
         }
+        if save
+            && let Some(path) = rfd::FileDialog::new()
+                .set_file_name("flatpak-batch-installer.log")
+                .save_file()
+        {
+            let text = self.log.iter().cloned().collect::<Vec<_>>().join("\n");
+            match atomic_write(&path, text.as_bytes()) {
+                Ok(()) => {
+                    self.status_message = format!("Log saved to {}.", path.display());
+                }
+                Err(error) => {
+                    self.error = Some(format!("Could not save the log: {error}"));
+                }
+            }
+        }
         if copy {
             let text = self.log.iter().cloned().collect::<Vec<_>>().join("\n");
             ctx.copy_text(text);
         }
     }
 
+    fn status_bar(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::bottom("status_bar").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let busy = !self.active_ops.is_empty() || self.preflight_running;
+                if busy {
+                    ui.spinner();
+                }
+                ui.label(truncate(&self.status_message, 160));
+                if let Some((done, total)) = self.preflight_progress {
+                    ui.label(format!("({done} of {total})"));
+                }
+                if busy {
+                    if self.operation_started.is_none() {
+                        self.operation_started = Some(Instant::now());
+                    }
+                    if let Some(started) = self.operation_started {
+                        ui.label(format!("Elapsed: {}s", started.elapsed().as_secs()));
+                        ui.ctx().request_repaint_after(Duration::from_millis(500));
+                    }
+                } else {
+                    self.operation_started = None;
+                }
+                if let Some(error) = &self.error {
+                    ui.colored_label(
+                        severity_color(Severity::Blocker, ui.visuals().dark_mode),
+                        truncate(error, 120),
+                    );
+                }
+            });
+        });
+    }
+
     fn modals(&mut self, ctx: &egui::Context) {
         self.preflight_modal(ctx);
         self.confirm_modal(ctx);
+        self.flatpakref_modal(ctx);
+        self.selection_drawer_window(ctx);
+        self.open_url_modal(ctx);
+        self.close_confirm_modal(ctx);
         self.help_window(ctx);
         self.shortcuts_window(ctx);
         self.options_window(ctx);
@@ -2466,13 +3344,200 @@ impl FbiApp {
         self.screenshot_window(ctx);
     }
 
+    fn remote_matching_url(&self, url: Option<&str>) -> Option<RemoteName> {
+        let url = url?.trim_end_matches('/');
+        self.remotes
+            .iter()
+            .find(|remote| {
+                remote
+                    .url
+                    .as_deref()
+                    .is_some_and(|configured| configured.trim_end_matches('/') == url)
+            })
+            .map(|remote| remote.name.clone())
+    }
+
+    fn flatpakref_modal(&mut self, ctx: &egui::Context) {
+        let Some(info) = self.pending_flatpakref.clone() else {
+            return;
+        };
+        let mut add = false;
+        let mut cancel = false;
+        let response = egui::Modal::new(egui::Id::unique("flatpakref_modal")).show(ctx, |ui| {
+            ui.set_max_width(560.0);
+            ui.heading("Open .flatpakref");
+            ui.label(format!(
+                "App: {}",
+                info.name.as_deref().unwrap_or("(missing Name)")
+            ));
+            if let Some(title) = &info.title {
+                ui.label(format!("Title: {title}"));
+            }
+            ui.label(format!(
+                "Repository URL: {}",
+                info.url.as_deref().unwrap_or("(none)")
+            ));
+            if let Some(repo) = &info.runtime_repo {
+                ui.label(format!("Runtime repo: {repo}"));
+            }
+            ui.label(if info.gpg_key_present {
+                format!(
+                    "GPG key: present, SHA-256 {}",
+                    info.gpg_key_sha256.as_deref().unwrap_or("(unavailable)")
+                )
+            } else {
+                "GPG key: none found".to_owned()
+            });
+            if info.is_runtime {
+                ui.label("This file describes a runtime, not an app.");
+            }
+            ui.separator();
+            ui.label(
+                "The app is added to the selection under a configured remote. If its \
+                 repository is not configured yet, add it first in Options -> Add from \
+                 .flatpakrepo.",
+            );
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(
+                        info.app_id.is_some() && !info.is_runtime,
+                        egui::Button::new("Add to selection"),
+                    )
+                    .clicked()
+                {
+                    add = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+        if response.should_close() {
+            cancel = true;
+        }
+        if add {
+            if let Some(app_id) = info.app_id.clone() {
+                let remote = self
+                    .remote_matching_url(info.url.as_deref())
+                    .unwrap_or_else(|| self.settings.remote.clone());
+                self.selection
+                    .insert(SelectedApp::new(remote.clone(), app_id.clone()));
+                self.status_message =
+                    format!("Added {app_id} from .flatpakref under remote {remote}.");
+            }
+            self.pending_flatpakref = None;
+        } else if cancel {
+            self.pending_flatpakref = None;
+        }
+    }
+
+    fn selection_drawer_window(&mut self, ctx: &egui::Context) {
+        if !self.selection_drawer {
+            return;
+        }
+        let mut open = true;
+        let mut close_clicked = false;
+        let mut remove: Option<SelectedApp> = None;
+        let fallback_remote = self.settings.remote.clone();
+        let selected_entries: Vec<SelectedApp> = self.selection.iter().cloned().collect();
+        let rows: Vec<(SelectedApp, String, bool)> = selected_entries
+            .iter()
+            .map(|selected| {
+                match self.catalog.iter().find(|app| {
+                    app.app_id == selected.app_id
+                        && app
+                            .remote
+                            .clone()
+                            .unwrap_or_else(|| fallback_remote.clone())
+                            == selected.remote
+                }) {
+                    Some(app) => (selected.clone(), app.name.clone(), false),
+                    None => (
+                        selected.clone(),
+                        "(not in the current catalog)".to_owned(),
+                        true,
+                    ),
+                }
+            })
+            .collect();
+        let missing_count = rows.iter().filter(|(_, _, missing)| *missing).count();
+        egui::Window::new(format!("Selection ({})", rows.len()))
+            .id(egui::Id::unique("selection_drawer"))
+            .open(&mut open)
+            .resizable(true)
+            .default_size([440.0, 420.0])
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "{} selected · {} not in the current catalog",
+                    rows.len(),
+                    missing_count
+                ));
+                ui.separator();
+                if rows.is_empty() {
+                    ui.label("No apps selected.");
+                }
+                egui::ScrollArea::vertical()
+                    .max_height(320.0)
+                    .show(ui, |ui| {
+                        for (selected, name, missing) in &rows {
+                            ui.horizontal(|ui| {
+                                ui.label(format!("{}  [{}]", selected.app_id, selected.remote));
+                                if *missing {
+                                    ui.colored_label(egui::Color32::from_rgb(235, 190, 80), name);
+                                } else {
+                                    ui.label(egui::RichText::new(name).weak().small());
+                                }
+                                if ui.small_button("Remove").clicked() {
+                                    remove = Some(selected.clone());
+                                }
+                            });
+                        }
+                    });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if !self.last_cleared_selection.is_empty() && ui.button("Undo clear").clicked()
+                    {
+                        for app in self.last_cleared_selection.drain(..) {
+                            self.selection.insert(app);
+                        }
+                    }
+                    if ui.button("Close").clicked() {
+                        close_clicked = true;
+                    }
+                });
+            });
+        if let Some(key) = remove {
+            self.selection.remove(&key);
+        }
+        if !open || close_clicked {
+            self.selection_drawer = false;
+        }
+    }
+
     fn preflight_modal(&mut self, ctx: &egui::Context) {
-        let Some(modal) = self.preflight_modal.take() else {
+        let Some(mut modal) = self.preflight_modal.take() else {
             return;
         };
         let mut do_install = false;
         let mut do_save = false;
         let mut do_close = false;
+        let mut do_copy_command = false;
+        let installation = modal.installation.clone();
+        let groups = modal.groups.clone();
+        let remote_urls: Vec<(RemoteName, String)> = groups
+            .iter()
+            .filter_map(|(remote, _)| {
+                self.remotes
+                    .iter()
+                    .find(|summary| &summary.name == remote)
+                    .and_then(|summary| summary.url.clone())
+                    .map(|url| (remote.clone(), url))
+            })
+            .collect();
+        let remotes_label: Vec<String> = groups
+            .iter()
+            .map(|(remote, _)| remote.as_str().to_owned())
+            .collect();
         let report = modal.report.clone();
         let actionable: Vec<AppId> = report
             .actionable_apps()
@@ -2483,13 +3548,62 @@ impl FbiApp {
             .global
             .iter()
             .any(|f| f.severity == Severity::Blocker);
+        let blocked_count = report.apps.iter().filter(|app| app.is_blocked()).count();
+        let warning_count = report
+            .global
+            .iter()
+            .filter(|f| f.severity == Severity::Warning)
+            .count()
+            + report
+                .apps
+                .iter()
+                .flat_map(|app| app.findings.iter())
+                .filter(|f| f.severity == Severity::Warning)
+                .count();
+        let critical_apps: Vec<AppId> = report
+            .actionable_apps()
+            .into_iter()
+            .filter(|app| {
+                app.permission_risks
+                    .iter()
+                    .any(|risk| risk.tier == fbi_core::RiskTier::Critical)
+            })
+            .map(|app| app.app_id.clone())
+            .collect();
+        let all_critical_acked = critical_apps
+            .iter()
+            .all(|id| modal.critical_ack.contains(id));
+        // R7: equivalent typed command, built from the same argv builder.
+        let command_preview = groups
+            .iter()
+            .map(|(remote, ids)| {
+                fbi_flatpak::install_command_preview(&installation, remote, ids)
+                    .unwrap_or_else(|error| format!("(command preview unavailable: {error})"))
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
         let response = egui::Modal::new(egui::Id::unique("preflight_modal")).show(ctx, |ui| {
             ui.set_max_width(760.0);
             ui.heading("Preflight review");
             ui.label(format!(
-                "Installation: {} · Apps: {}",
-                report.installation, report.totals.app_count
+                "Installation: {} · Remote(s): {} · Apps: {}",
+                installation,
+                if remotes_label.is_empty() {
+                    "(none)".to_owned()
+                } else {
+                    remotes_label.join(", ")
+                },
+                report.totals.app_count
             ));
+            for (remote, url) in &remote_urls {
+                ui.label(format!("Remote {remote} URL: {url}"));
+            }
+            ui.horizontal(|ui| {
+                if ui.button("Copy equivalent command").clicked() {
+                    do_copy_command = true;
+                }
+                ui.label(egui::RichText::new(&command_preview).monospace().small());
+            });
             ui.label(format!(
                 "Download: {} · Installed size: {} · Runtimes to fetch: {}",
                 format_bytes(report.totals.download_bytes),
@@ -2504,73 +3618,50 @@ impl FbiApp {
             if report.global.is_empty() {
                 ui.label("No global issues found.");
             }
+            let dark = ui.visuals().dark_mode;
             for finding in &report.global {
                 ui.colored_label(
-                    severity_color(finding.severity),
+                    severity_color(finding.severity, dark),
                     format!("[{}] {}", finding.severity.label(), finding.message),
                 );
             }
             ui.separator();
+            ui.label(format!(
+                "Summary: {} app(s) · {blocked_count} blocked · {warning_count} warning(s) \
+                 · {} with Critical permissions",
+                report.apps.len(),
+                critical_apps.len()
+            ));
             egui::ScrollArea::vertical()
-                .max_height(300.0)
+                .max_height(320.0)
                 .show(ui, |ui| {
-                    for app in &report.apps {
-                        ui.group(|ui| {
-                            ui.horizontal(|ui| {
-                                ui.strong(app.app_id.as_str());
-                                let action_text = match &app.action {
-                                    Action::Install => "Install".to_owned(),
-                                    Action::Reinstall => "Reinstall".to_owned(),
-                                    Action::Skip(reason) => format!("Skip: {reason}"),
-                                };
-                                ui.label(format!("· {action_text}"));
-                                if let Some(info) = &app.info {
-                                    if let Some(size) = info.download_size {
-                                        ui.label(format!("· {} download", format_bytes(size)));
-                                    }
-                                    if let Some(size) = info.installed_size {
-                                        ui.label(format!("· {} installed", format_bytes(size)));
-                                    }
-                                    if let Some(version) = &info.version {
-                                        ui.label(format!("· v{version}"));
-                                    }
+                    for (section, priority, default_open) in [
+                        ("Blocked", 4u8, true),
+                        ("Critical permissions", 3, true),
+                        ("Warnings and permissions", 2, true),
+                        ("No findings", 1, false),
+                    ] {
+                        let section_apps: Vec<&fbi_core::AppPreflight> = report
+                            .apps
+                            .iter()
+                            .filter(|app| app_section(app) == priority)
+                            .collect();
+                        if section_apps.is_empty() {
+                            continue;
+                        }
+                        egui::CollapsingHeader::new(format!("{section} ({})", section_apps.len()))
+                            .id_salt(format!("preflight_section_{priority}"))
+                            .default_open(default_open)
+                            .show(ui, |ui| {
+                                for app in section_apps {
+                                    render_preflight_app(ui, app, &mut modal.critical_ack);
                                 }
                             });
-                            if let Some(info) = &app.info
-                                && let Some(runtime) = &info.runtime
-                            {
-                                ui.label(format!("Runtime: {runtime}"));
-                            }
-                            if !app.permission_risks.is_empty() {
-                                ui.horizontal_wrapped(|ui| {
-                                    for risk in &app.permission_risks {
-                                        ui.label(
-                                            egui::RichText::new(format!("⚠ {}", risk.token))
-                                                .color(egui::Color32::from_rgb(230, 180, 60)),
-                                        )
-                                        .on_hover_text(&risk.explanation);
-                                    }
-                                });
-                            }
-                            for finding in &app.findings {
-                                ui.colored_label(
-                                    severity_color(finding.severity),
-                                    format!("[{}] {}", finding.severity.label(), finding.message),
-                                );
-                            }
-                            if app.is_blocked() {
-                                ui.colored_label(
-                                    egui::Color32::from_rgb(255, 120, 120),
-                                    "Blocked: this app cannot be installed.",
-                                );
-                            }
-                        });
-                        ui.add_space(4.0);
                     }
                 });
             ui.separator();
             ui.horizontal(|ui| {
-                let can_install = !actionable.is_empty() && !global_blocked;
+                let can_install = !actionable.is_empty() && !global_blocked && all_critical_acked;
                 if ui
                     .add_enabled(
                         can_install,
@@ -2587,15 +3678,23 @@ impl FbiApp {
                     do_close = true;
                 }
                 if !can_install {
-                    ui.label("Resolve blockers, or deselect blocked apps.");
+                    ui.label(if !all_critical_acked {
+                        "Confirm the Critical permission notices first."
+                    } else {
+                        "Resolve blockers, or deselect blocked apps."
+                    });
                 }
             });
         });
         if response.should_close() {
             do_close = true;
         }
+        if do_copy_command {
+            ctx.copy_text(command_preview);
+            self.status_message = "Equivalent command copied.".to_owned();
+        }
         if do_install {
-            self.start_install(actionable);
+            self.start_install_groups(installation, groups);
         } else if do_save {
             let Some(path) = rfd::FileDialog::new()
                 .set_title("Save preflight report")
@@ -2607,7 +3706,7 @@ impl FbiApp {
                 return;
             };
             match serde_json::to_string_pretty(&report) {
-                Ok(text) => match fs::write(&path, text) {
+                Ok(text) => match atomic_write(&path, text.as_bytes()) {
                     Ok(()) => {
                         self.status_message = format!("Saved report to {}.", path.display());
                     }
@@ -2632,9 +3731,23 @@ impl FbiApp {
         let title = match &confirm.kind {
             ConfirmKind::Uninstall { .. } => "Confirm uninstall",
             ConfirmKind::UpdateAll { .. } | ConfirmKind::UpdateSelected { .. } => "Confirm update",
-            ConfirmKind::AddRemote { .. } => "Confirm add remote",
+            ConfirmKind::AddRemote { insecure_http, .. } => {
+                if *insecure_http {
+                    "Confirm add remote (plain HTTP)"
+                } else {
+                    "Confirm add remote"
+                }
+            }
+            ConfirmKind::SetRemoteUrl { insecure_http, .. } => {
+                if *insecure_http {
+                    "Confirm change remote URL (plain HTTP)"
+                } else {
+                    "Confirm change remote URL"
+                }
+            }
             ConfirmKind::RemoveRemote { .. } => "Confirm remove remote",
             ConfirmKind::RepairRemote { .. } => "Confirm repair remote",
+            ConfirmKind::SelectMany { .. } => "Confirm large selection",
         };
         let response = egui::Modal::new(egui::Id::unique("confirm_modal")).show(ctx, |ui| {
             ui.set_max_width(560.0);
@@ -2661,11 +3774,16 @@ impl FbiApp {
         }
         if do_confirm {
             match confirm.kind.clone() {
+                ConfirmKind::SelectMany { add, .. } => {
+                    for key in add {
+                        self.selection.insert(key);
+                    }
+                }
                 ConfirmKind::Uninstall { groups } => {
                     let mut first = true;
-                    for (installation, ids) in groups {
+                    for (installation, refs) in groups {
                         if first {
-                            self.start_uninstall_group(installation, ids);
+                            self.start_uninstall_group(installation, refs);
                             first = false;
                         } else {
                             // Serialize extra installation groups through the queue.
@@ -2680,7 +3798,7 @@ impl FbiApp {
                             let _ = self.cmd_tx.send(WorkerCommand::Uninstall {
                                 op_id,
                                 installation,
-                                ids,
+                                refs,
                             });
                         }
                     }
@@ -2695,8 +3813,19 @@ impl FbiApp {
                     installation,
                     remote,
                     url,
+                    insecure_http: _,
+                    repo_text,
+                    gpg_key_file,
                 } => {
-                    self.start_add_remote_custom(installation, remote, url);
+                    self.start_add_remote_with(installation, remote, url, repo_text, gpg_key_file);
+                }
+                ConfirmKind::SetRemoteUrl {
+                    installation,
+                    remote,
+                    url,
+                    insecure_http: _,
+                } => {
+                    self.start_set_remote_url(installation, remote, url);
                 }
                 ConfirmKind::RemoveRemote {
                     installation,
@@ -2780,12 +3909,14 @@ impl FbiApp {
                     ui.label("• Missing remote: click Add Flathub remote.");
                     ui.label(
                         "• Broken remote metadata or signing key: click Repair remote, then confirm. \
-                         The app removes and re-adds the remote. Installed apps stay.",
+                         The app refreshes the metadata and, for a built-in remote with its \
+                         standard URL, updates the signing key in place. The remote is never \
+                         removed first. Installed apps stay.",
                     );
                     ui.label("• Stale categories or sizes: refresh AppStream metadata.");
                     ui.label("• User scope needs no administrator password.");
                     ui.label(
-                        "• System scope shows an administrator login dialog (polkit) when needed.",
+                        "• System scope may ask for an administrator password (polkit) when needed.",
                     );
                     ui.label("• Logs: $XDG_STATE_HOME/fbi/logs/fbi.log (7 days retained).");
                     ui.label("• Crash reports: $XDG_STATE_HOME/fbi/crashes/.");
@@ -2845,8 +3976,8 @@ impl FbiApp {
         let mut open_url: Option<String> = None;
         egui::Window::new("Options")
             .open(&mut open)
-            .resizable(false)
-            .default_width(460.0)
+            .resizable(true)
+            .default_width(580.0)
             .show(ctx, |ui| {
                 ui.strong("Theme");
                 let previous_theme = self.settings.theme;
@@ -2856,6 +3987,20 @@ impl FbiApp {
                     ui.radio_value(&mut self.settings.theme, ThemePref::Dark, "Dark");
                 });
                 if self.settings.theme != previous_theme {
+                    self.save_settings();
+                }
+                ui.separator();
+                ui.strong("Images");
+                let previous_images = self.settings.load_remote_images;
+                ui.checkbox(
+                    &mut self.settings.load_remote_images,
+                    "Load images from the internet in the screenshot viewer",
+                );
+                ui.label(
+                    "Off by default. Screenshots are downloaded over HTTPS. The app asks before \
+                     loading from a host other than the selected remote's host.",
+                );
+                if self.settings.load_remote_images != previous_images {
                     self.save_settings();
                 }
                 ui.separator();
@@ -2871,15 +4016,43 @@ impl FbiApp {
                     {
                         self.start_update_appstream();
                     }
+                });
+                ui.separator();
+                ui.strong("Remote presets");
+                ui.horizontal_wrapped(|ui| {
+                    let enabled = !self.maintenance_busy();
                     if ui
-                        .add_enabled(maintenance_enabled, egui::Button::new("Add Flathub remote"))
+                        .add_enabled(enabled, egui::Button::new("Flathub"))
                         .on_hover_text(
                             "Add Flathub for the selected scope. User scope needs no password. \
-                             System scope opens an admin login dialog.",
+                             System scope may ask for an administrator password.",
                         )
                         .clicked()
                     {
                         self.start_add_remote();
+                    }
+                    if ui
+                        .add_enabled(enabled, egui::Button::new("Flathub Beta (unstable)"))
+                        .clicked()
+                        && let Ok(name) = RemoteName::parse("flathub-beta")
+                    {
+                        self.start_add_remote_custom(
+                            self.installation(),
+                            name,
+                            "https://dl.flathub.org/beta-repo/flathub-beta.flatpakrepo"
+                                .to_owned(),
+                        );
+                    }
+                    if ui
+                        .add_enabled(enabled, egui::Button::new("GNOME Nightly (unstable)"))
+                        .clicked()
+                        && let Ok(name) = RemoteName::parse("gnome-nightly")
+                    {
+                        self.start_add_remote_custom(
+                            self.installation(),
+                            name,
+                            "https://sdk.gnome.org/gnome-nightly.flatpakrepo".to_owned(),
+                        );
                     }
                 });
                 ui.separator();
@@ -2900,37 +4073,332 @@ impl FbiApp {
                     ui.label("No remotes found for this scope.");
                 } else {
                     for remote in self.remotes.clone() {
-                        ui.horizontal(|ui| {
-                            ui.label(remote.label());
+                        ui.group(|ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(remote.label());
+                                if remote.disabled {
+                                    ui.label(egui::RichText::new("disabled").weak());
+                                }
+                                if remote.no_gpg_verify() {
+                                    ui.label("no-gpg-verify");
+                                }
+                                if remote.filtered() {
+                                    ui.label("filtered");
+                                }
+                                if remote.has_subset() {
+                                    ui.label(format!(
+                                        "subset: {}",
+                                        remote.subset.as_deref().unwrap_or("")
+                                    ));
+                                }
+                                if let Some(priority) = &remote.priority {
+                                    ui.label(egui::RichText::new(format!("priority {priority}")).weak().small());
+                                }
+                            });
                             if let Some(url) = &remote.url {
                                 ui.label(egui::RichText::new(url).weak().small());
                             }
-                            if ui
-                                .add_enabled(
-                                    !self.maintenance_busy(),
-                                    egui::Button::new("Remove"),
-                                )
-                                .clicked()
+                            if let Some(homepage) = &remote.homepage {
+                                ui.label(egui::RichText::new(homepage).weak().small());
+                            }
+                            ui.horizontal_wrapped(|ui| {
+                                let busy = self.maintenance_busy();
+                                if ui
+                                    .add_enabled(
+                                        !busy,
+                                        egui::Button::new(if remote.disabled {
+                                            "Enable"
+                                        } else {
+                                            "Disable"
+                                        }),
+                                    )
+                                    .clicked()
+                                {
+                                    self.start_set_remote_enabled(
+                                        self.installation(),
+                                        remote.name.clone(),
+                                        remote.disabled,
+                                    );
+                                }
+                                if ui
+                                    .add_enabled(!busy, egui::Button::new("Set URL..."))
+                                    .clicked()
+                                {
+                                    self.remote_url_edit = Some((
+                                        remote.name.clone(),
+                                        remote.url.clone().unwrap_or_default(),
+                                    ));
+                                }
+                                if ui
+                                    .add_enabled(!busy, egui::Button::new("Refresh metadata"))
+                                    .clicked()
+                                {
+                                    self.start_update_appstream_for(remote.name.clone());
+                                }
+                                if ui
+                                    .add_enabled(!busy, egui::Button::new("Repair"))
+                                    .clicked()
+                                {
+                                    self.start_repair_remote(
+                                        self.installation(),
+                                        remote.name.clone(),
+                                    );
+                                }
+                                if ui
+                                    .add_enabled(!busy, egui::Button::new("Remove"))
+                                    .clicked()
+                                {
+                                    let installation = self.installation();
+                                    self.confirm_modal = Some(ConfirmState {
+                                        kind: ConfirmKind::RemoveRemote {
+                                            installation: installation.clone(),
+                                            remote: remote.name.clone(),
+                                        },
+                                        lines: vec![
+                                            format!(
+                                                "Remove the remote '{}' from the {} installation?",
+                                                remote.name, installation
+                                            ),
+                                            "Installed apps stay. Flatpak refuses to remove a remote that is in use."
+                                                .to_owned(),
+                                        ],
+                                    });
+                                }
+                            });
+                            if let Some((edit_remote, edit_url)) = self.remote_url_edit.clone()
+                                && edit_remote == remote.name
                             {
-                                let installation = self.installation();
-                                self.confirm_modal = Some(ConfirmState {
-                                    kind: ConfirmKind::RemoveRemote {
-                                        installation: installation.clone(),
-                                        remote: remote.name.clone(),
-                                    },
-                                    lines: vec![
-                                        format!(
-                                            "Remove the remote '{}' from the {} installation?",
-                                            remote.name, installation
-                                        ),
-                                        "Installed apps stay. Flatpak refuses to remove a remote that is in use."
-                                            .to_owned(),
-                                    ],
+                                let mut text = edit_url;
+                                let mut keep = true;
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label("New URL");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut text)
+                                            .desired_width(260.0),
+                                    );
+                                    if ui
+                                        .add_enabled(
+                                            !self.maintenance_busy(),
+                                            egui::Button::new("Save URL"),
+                                        )
+                                        .clicked()
+                                    {
+                                        match validate_remote_url(&text) {
+                                            Ok(scheme) => {
+                                                let url = text.trim().to_owned();
+                                                let installation = self.installation();
+                                                let mut lines = vec![format!(
+                                                    "Change the URL of remote '{}' to {url}?",
+                                                    remote.name
+                                                )];
+                                                let insecure_http =
+                                                    scheme == RemoteUrlScheme::Http;
+                                                if insecure_http {
+                                                    lines.push(
+                                                        "Warning: this remote URL uses plain \
+                                                         HTTP. Flatpak repo metadata and app \
+                                                         refs are not authenticated and can be \
+                                                         changed on the network."
+                                                            .to_owned(),
+                                                    );
+                                                }
+                                                self.confirm_modal = Some(ConfirmState {
+                                                    kind: ConfirmKind::SetRemoteUrl {
+                                                        installation,
+                                                        remote: remote.name.clone(),
+                                                        url,
+                                                        insecure_http,
+                                                    },
+                                                    lines,
+                                                });
+                                                keep = false;
+                                            }
+                                            Err(error) => self.error = Some(error),
+                                        }
+                                    }
+                                    if ui.button("Cancel").clicked() {
+                                        keep = false;
+                                    }
                                 });
+                                if keep {
+                                    self.remote_url_edit = Some((edit_remote, text));
+                                } else if self
+                                    .remote_url_edit
+                                    .as_ref()
+                                    .is_some_and(|(name, _)| name == &remote.name)
+                                {
+                                    self.remote_url_edit = None;
+                                }
                             }
                         });
                     }
                 }
+                ui.separator();
+                ui.strong("Add from .flatpakrepo");
+                ui.label(
+                    egui::RichText::new(
+                        "Inspect a .flatpakrepo file or HTTPS URL first. The app shows \
+                         the title, URL and GPG key SHA-256 before it adds the remote.",
+                    )
+                    .weak()
+                    .small(),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    let busy = self.maintenance_busy();
+                    ui.label("File URL");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.repo_url_input)
+                            .hint_text("https://example.org/repo.flatpakrepo")
+                            .desired_width(230.0),
+                    );
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("Inspect URL"))
+                        .clicked()
+                    {
+                        let url = self.repo_url_input.trim().to_owned();
+                        if url.is_empty() {
+                            self.error = Some("Enter a .flatpakrepo URL.".to_owned());
+                        } else if !url.starts_with("https://") {
+                            self.error =
+                                Some("Repository file URLs must use HTTPS.".to_owned());
+                        } else {
+                            self.inspect_flatpakrepo(RepoSource::Url(url));
+                        }
+                    }
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("Choose file..."))
+                        .clicked()
+                        && let Some(path) = rfd::FileDialog::new()
+                            .set_title("Choose .flatpakrepo file")
+                            .add_filter("Flatpak repo file", &["flatpakrepo"])
+                            .pick_file()
+                    {
+                        self.inspect_flatpakrepo(RepoSource::File(path));
+                    }
+                });
+                if self.pending_repo_request.is_some() {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Reading .flatpakrepo...");
+                    });
+                }
+                if let Some(inspection) = self.repo_info.clone() {
+                    ui.group(|ui| {
+                        ui.label(format!("Source: {}", inspection.source_label));
+                        ui.label(format!(
+                            "Title: {}",
+                            inspection.info.title.as_deref().unwrap_or("(none)")
+                        ));
+                        ui.label(format!(
+                            "URL: {}",
+                            inspection.info.url.as_deref().unwrap_or("(none)")
+                        ));
+                        if let Some(runtime) = &inspection.info.runtime {
+                            ui.label(format!("Runtime: {runtime}"));
+                        }
+                        if inspection.info.gpg_key_present {
+                            ui.label(format!(
+                                "GPG key: present, SHA-256 {}",
+                                inspection
+                                    .info
+                                    .gpg_key_sha256
+                                    .as_deref()
+                                    .unwrap_or("(unavailable)")
+                            ));
+                        } else {
+                            ui.label("GPG key: none found");
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Remote name");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.new_remote_name)
+                                    .desired_width(140.0),
+                            );
+                            if ui
+                                .add_enabled(
+                                    !self.maintenance_busy(),
+                                    egui::Button::new("Add this repository..."),
+                                )
+                                .clicked()
+                            {
+                                match RemoteName::parse(self.new_remote_name.trim()) {
+                                    Ok(name) => {
+                                        let info = &inspection.info;
+                                        let url = info
+                                            .url
+                                            .clone()
+                                            .unwrap_or_else(|| inspection.source_label.clone());
+                                        match validate_remote_url(&url) {
+                                            Ok(scheme) => {
+                                                let installation = self.installation();
+                                                let insecure_http = scheme
+                                                    == RemoteUrlScheme::Http
+                                                    || url.starts_with("http://");
+                                                let key_line = if info.gpg_key_present {
+                                                    format!(
+                                                        "present (SHA-256 {})",
+                                                        info.gpg_key_sha256
+                                                            .as_deref()
+                                                            .unwrap_or("(unavailable)")
+                                                    )
+                                                } else {
+                                                    "no GPGKey found".to_owned()
+                                                };
+                                                let mut lines = vec![
+                                                    format!(
+                                                        "Add the remote '{name}' from {} to the \
+                                                         {installation} installation?",
+                                                        inspection.source_label
+                                                    ),
+                                                    format!("Repository URL: {url}"),
+                                                    format!("GPG key: {key_line}"),
+                                                ];
+                                                if !info.gpg_key_present {
+                                                    lines.push(
+                                                        "Warning: no GPGKey is in this file. \
+                                                         Flatpak may refuse this remote."
+                                                            .to_owned(),
+                                                    );
+                                                }
+                                                if insecure_http {
+                                                    lines.push(
+                                                        "Warning: this repository URL uses \
+                                                         plain HTTP. Flatpak repo metadata \
+                                                         and app refs are not authenticated \
+                                                         and can be changed on the network."
+                                                            .to_owned(),
+                                                    );
+                                                }
+                                                self.confirm_modal = Some(ConfirmState {
+                                                    kind: ConfirmKind::AddRemote {
+                                                        installation,
+                                                        remote: name,
+                                                        url,
+                                                        insecure_http,
+                                                        repo_text: Some(info.raw.clone()),
+                                                        gpg_key_file: None,
+                                                    },
+                                                    lines,
+                                                });
+                                            }
+                                            Err(error) => self.error = Some(error),
+                                        }
+                                    }
+                                    Err(error) => {
+                                        self.error = Some(format!(
+                                            "Invalid remote name: {error}"
+                                        ));
+                                    }
+                                }
+                            }
+                            if ui.button("Discard").clicked() {
+                                self.repo_info = None;
+                            }
+                        });
+                    });
+                }
+                ui.separator();
+                ui.strong("Add custom remote");
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Name");
                     ui.add(
@@ -2946,6 +4414,22 @@ impl FbiApp {
                     if ui
                         .add_enabled(
                             !self.maintenance_busy(),
+                            egui::Button::new("Key file..."),
+                        )
+                        .on_hover_text(
+                            "Required for a raw repository URL: a key file passed with \
+                             --gpg-import.",
+                        )
+                        .clicked()
+                        && let Some(path) = rfd::FileDialog::new()
+                            .set_title("Choose GPG key file")
+                            .pick_file()
+                    {
+                        self.remote_gpg_key = Some(path);
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.maintenance_busy(),
                             egui::Button::new("Add remote"),
                         )
                         .clicked()
@@ -2953,19 +4437,55 @@ impl FbiApp {
                         let name = RemoteName::parse(self.new_remote_name.trim());
                         let url = validate_remote_url(&self.new_remote_url);
                         match (name, url) {
-                            (Ok(name), Ok(())) => {
+                            (Ok(name), Ok(scheme)) => {
                                 let url = self.new_remote_url.trim().to_owned();
-                                let installation = self.installation();
-                                self.confirm_modal = Some(ConfirmState {
-                                    kind: ConfirmKind::AddRemote {
-                                        installation: installation.clone(),
-                                        remote: name.clone(),
-                                        url: url.clone(),
-                                    },
-                                    lines: vec![format!(
+                                let is_repo_file = url
+                                    .to_ascii_lowercase()
+                                    .ends_with(".flatpakrepo");
+                                let gpg_key_file = if is_repo_file {
+                                    None
+                                } else {
+                                    self.remote_gpg_key.clone()
+                                };
+                                if !is_repo_file && gpg_key_file.is_none() {
+                                    self.error = Some(
+                                        "Raw repository URLs need a GPG key file. Choose a \
+                                         key file with Key file... first."
+                                            .to_owned(),
+                                    );
+                                } else {
+                                    let installation = self.installation();
+                                    let mut lines = vec![format!(
                                         "Add the remote '{name}' ({url}) to the {installation} installation?"
-                                    )],
-                                });
+                                    )];
+                                    let insecure_http = scheme == RemoteUrlScheme::Http;
+                                    if insecure_http {
+                                        lines.push(
+                                            "Warning: this remote URL uses plain HTTP. Flatpak repo \
+                                             metadata and app refs are not authenticated and can be \
+                                             changed on the network. Use HTTPS unless you control the \
+                                             network."
+                                                .to_owned(),
+                                        );
+                                    }
+                                    if let Some(key) = &gpg_key_file {
+                                        lines.push(format!(
+                                            "GPG key file: {}",
+                                            key.display()
+                                        ));
+                                    }
+                                    self.confirm_modal = Some(ConfirmState {
+                                        kind: ConfirmKind::AddRemote {
+                                            installation: installation.clone(),
+                                            remote: name.clone(),
+                                            url: url.clone(),
+                                            insecure_http,
+                                            repo_text: None,
+                                            gpg_key_file,
+                                        },
+                                        lines,
+                                    });
+                                }
                             }
                             (Err(error), _) => {
                                 self.error = Some(format!("Invalid remote name: {error}"));
@@ -2976,6 +4496,14 @@ impl FbiApp {
                         }
                     }
                 });
+                if let Some(key) = self.remote_gpg_key.clone() {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("Selected key file: {}", key.display()));
+                        if ui.button("Clear key file").clicked() {
+                            self.remote_gpg_key = None;
+                        }
+                    });
+                }
                 ui.separator();
                 ui.strong("App updates");
                 ui.label(format!(
@@ -3039,11 +4567,11 @@ impl FbiApp {
                 });
             });
         self.show_options = open;
-        if let Some(url) = open_url
-            && open::that(&url).is_err()
-        {
-            self.status_message =
-                "Could not open a browser. Use Copy link in the update banner.".to_owned();
+        if let Some(url) = open_url {
+            self.pending_open_url = Some(PendingOpen {
+                url,
+                label: "release",
+            });
         }
         if want_check {
             self.check_updates_now();
@@ -3058,6 +4586,7 @@ impl eframe::App for FbiApp {
         for event in events {
             self.handle_event(event);
         }
+        self.check_close(&ctx);
         self.apply_theme(&ctx);
         self.handle_shortcuts(&ctx);
         let installed_ids: HashSet<AppId> = self
@@ -3071,12 +4600,10 @@ impl eframe::App for FbiApp {
         if self.detail_app.is_some() {
             self.detail_panel(ui);
         }
+        self.status_bar(ui);
         self.log_panel(ui);
         self.central(ui, &visible, &installed_ids);
         self.modals(&ctx);
-        if !self.active_ops.is_empty() || self.preflight_running || self.loading_installed {
-            ctx.request_repaint_after(Duration::from_millis(100));
-        }
     }
 }
 
@@ -3088,13 +4615,21 @@ fn sort_button<T: PartialEq + Copy>(
 ) -> Option<(T, bool)> {
     let active = sort.0 == column;
     let arrow = if active {
-        if sort.1 { " (asc)" } else { " (desc)" }
+        if sort.1 { " 🔼" } else { " 🔽" }
     } else {
         ""
     };
     if ui
         .selectable_label(active, format!("{title}{arrow}"))
-        .on_hover_text("Click to sort this column")
+        .on_hover_text(if active {
+            if sort.1 {
+                "Sorted ascending; click to sort descending"
+            } else {
+                "Sorted descending; click to sort ascending"
+            }
+        } else {
+            "Click to sort this column"
+        })
         .clicked()
     {
         Some(if active {
@@ -3107,37 +4642,260 @@ fn sort_button<T: PartialEq + Copy>(
     }
 }
 
-fn severity_color(severity: Severity) -> egui::Color32 {
-    match severity {
-        Severity::Info => egui::Color32::from_rgb(160, 190, 230),
-        Severity::Warning => egui::Color32::from_rgb(235, 190, 80),
-        Severity::Blocker => egui::Color32::from_rgb(255, 110, 110),
+#[derive(PartialEq, Eq)]
+struct VisibleKey {
+    query: String,
+    category: Option<String>,
+    status: StatusFilter,
+    remote: RemoteName,
+    all_remotes: bool,
+    generation: u64,
+    installed_hash: u64,
+    updates_len: usize,
+    sort: (CatalogSort, bool),
+    selection: BTreeSet<SelectedApp>,
+}
+
+fn severity_color(severity: Severity, dark: bool) -> egui::Color32 {
+    if dark {
+        match severity {
+            Severity::Info => egui::Color32::from_rgb(160, 190, 230),
+            Severity::Warning => egui::Color32::from_rgb(235, 200, 90),
+            Severity::Blocker => egui::Color32::from_rgb(255, 120, 120),
+        }
+    } else {
+        match severity {
+            Severity::Info => egui::Color32::from_rgb(20, 75, 130),
+            Severity::Warning => egui::Color32::from_rgb(125, 75, 0),
+            Severity::Blocker => egui::Color32::from_rgb(170, 0, 30),
+        }
     }
 }
 
-fn fetch_screenshot_bytes(url: &str) -> Result<Vec<u8>, String> {
-    let config = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(25)))
-        .user_agent(format!(
-            "flatpak-batch-installer/{}",
-            env!("CARGO_PKG_VERSION")
-        ))
-        .build();
-    let agent = config.new_agent();
-    let mut response = agent
-        .get(url)
-        .call()
-        .map_err(|error| format!("download failed ({error})"))?;
-    let bytes = response
-        .body_mut()
-        .with_config()
-        .limit(MAX_SCREENSHOT_BYTES)
-        .read_to_vec()
-        .map_err(|error| format!("read failed ({error})"))?;
+fn risk_color(tier: fbi_core::RiskTier, dark: bool) -> egui::Color32 {
+    if dark {
+        match tier {
+            fbi_core::RiskTier::Critical => egui::Color32::from_rgb(255, 120, 120),
+            fbi_core::RiskTier::High => egui::Color32::from_rgb(240, 160, 80),
+            fbi_core::RiskTier::Medium => egui::Color32::from_rgb(230, 190, 70),
+        }
+    } else {
+        match tier {
+            fbi_core::RiskTier::Critical => egui::Color32::from_rgb(170, 0, 30),
+            fbi_core::RiskTier::High => egui::Color32::from_rgb(140, 70, 0),
+            fbi_core::RiskTier::Medium => egui::Color32::from_rgb(120, 90, 0),
+        }
+    }
+}
+
+fn app_section(app: &fbi_core::AppPreflight) -> u8 {
+    if app.is_blocked() {
+        4
+    } else if app
+        .permission_risks
+        .iter()
+        .any(|risk| risk.tier == fbi_core::RiskTier::Critical)
+    {
+        3
+    } else if !app.findings.is_empty() || !app.permission_risks.is_empty() {
+        2
+    } else {
+        1
+    }
+}
+
+fn render_preflight_app(
+    ui: &mut egui::Ui,
+    app: &fbi_core::AppPreflight,
+    critical_ack: &mut HashSet<AppId>,
+) {
+    let dark = ui.visuals().dark_mode;
+    ui.group(|ui| {
+        ui.horizontal(|ui| {
+            ui.strong(app.app_id.as_str());
+            let action_text = match &app.action {
+                Action::Install => "Install".to_owned(),
+                Action::Reinstall => "Reinstall".to_owned(),
+                Action::Skip(reason) => format!("Skip: {reason}"),
+            };
+            ui.label(format!("· {action_text}"));
+            if let Some(info) = &app.info {
+                if let Some(size) = info.download_size {
+                    ui.label(format!("· {} download", format_bytes(size)));
+                }
+                if let Some(size) = info.installed_size {
+                    ui.label(format!("· {} installed", format_bytes(size)));
+                }
+                if let Some(version) = &info.version {
+                    ui.label(format!("· v{version}"));
+                }
+            }
+        });
+        if let Some(info) = &app.info
+            && let Some(runtime) = &info.runtime
+        {
+            ui.label(format!("Runtime: {runtime}"));
+        }
+        if !app.permission_risks.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                for risk in &app.permission_risks {
+                    ui.label(
+                        egui::RichText::new(format!("⚠ [{}] {}", risk.tier.label(), risk.token))
+                            .color(risk_color(risk.tier, dark)),
+                    )
+                    .on_hover_text(&risk.explanation);
+                }
+            });
+        }
+        for finding in &app.findings {
+            ui.colored_label(
+                severity_color(finding.severity, dark),
+                format!("[{}] {}", finding.severity.label(), finding.message),
+            );
+        }
+        if app.is_blocked() {
+            ui.colored_label(
+                severity_color(Severity::Blocker, dark),
+                "Blocked: this app cannot be installed.",
+            );
+        }
+        let has_critical = app
+            .permission_risks
+            .iter()
+            .any(|risk| risk.tier == fbi_core::RiskTier::Critical);
+        if has_critical && !app.is_blocked() {
+            let mut checked = critical_ack.contains(&app.app_id);
+            if ui
+                .checkbox(
+                    &mut checked,
+                    format!("I understand the Critical permissions of {}", app.app_id),
+                )
+                .changed()
+            {
+                if checked {
+                    critical_ack.insert(app.app_id.clone());
+                } else {
+                    critical_ack.remove(&app.app_id);
+                }
+            }
+        }
+    });
+    ui.add_space(4.0);
+}
+
+fn fetch_and_decode_screenshot(url: &str, max_side: u32) -> Result<DecodedImage, String> {
+    if !url.starts_with("https://") {
+        return Err("only HTTPS image links are allowed".to_owned());
+    }
+    let bytes = fbi_flatpak::http::get_bytes(url, MAX_SCREENSHOT_BYTES, Duration::from_secs(25))?;
     if bytes.is_empty() {
         return Err("the image file is empty".to_owned());
     }
-    Ok(bytes)
+    decode_image_limited(&bytes, max_side.max(1))
+}
+
+fn decode_image_limited(bytes: &[u8], max_side: u32) -> Result<DecodedImage, String> {
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    limits.max_image_width = Some(10_000);
+    limits.max_image_height = Some(10_000);
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|error| format!("could not read the image ({error})"))?;
+    reader.limits(limits);
+    let image = reader
+        .decode()
+        .map_err(|error| format!("could not decode the image ({error})"))?;
+    let (width, height) = (image.width(), image.height());
+    if width == 0 || height == 0 {
+        return Err("the image has an unsupported size".to_owned());
+    }
+    let image = if width > max_side || height > max_side {
+        image.thumbnail(max_side, max_side)
+    } else {
+        image
+    };
+    let rgba = image.to_rgba8();
+    let (width, height) = (rgba.width() as usize, rgba.height() as usize);
+    if width == 0 || height == 0 || width > 10_000 || height > 10_000 {
+        return Err("the image has an unsupported size".to_owned());
+    }
+    Ok(DecodedImage {
+        rgba: rgba.into_raw(),
+        width,
+        height,
+    })
+}
+
+fn load_icon_texture(
+    ctx: &egui::Context,
+    cache: &mut HashMap<String, Option<egui::TextureHandle>>,
+    dir: &Path,
+    rel: &str,
+) -> Option<egui::TextureHandle> {
+    if !valid_cached_icon_path(rel) {
+        return None;
+    }
+    let path = dir.join(rel);
+    let key = path.to_string_lossy().into_owned();
+    if let Some(cached) = cache.get(&key) {
+        return cached.clone();
+    }
+    let texture = decode_icon_file(ctx, &path);
+    cache.insert(key, texture.clone());
+    texture
+}
+
+fn decode_icon_file(ctx: &egui::Context, path: &Path) -> Option<egui::TextureHandle> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_ICON_FILE_BYTES {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(32 * 1024 * 1024);
+    limits.max_image_width = Some(MAX_ICON_TEXTURE_SIDE);
+    limits.max_image_height = Some(MAX_ICON_TEXTURE_SIDE);
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    reader.limits(limits);
+    let image = reader.decode().ok()?;
+    let image = if image.width() > 64 || image.height() > 64 {
+        image.thumbnail(64, 64)
+    } else {
+        image
+    };
+    let rgba = image.to_rgba8();
+    let (width, height) = (rgba.width() as usize, rgba.height() as usize);
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let color = egui::ColorImage::from_rgba_unmultiplied([width, height], rgba.as_raw());
+    Some(ctx.load_texture(
+        format!("icon:{}", path.display()),
+        color,
+        egui::TextureOptions::LINEAR,
+    ))
+}
+
+fn url_host(url: &str) -> Option<String> {
+    let rest = url.split_once("://")?.1;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let authority = authority
+        .rsplit_once('@')
+        .map(|(_, host)| host)
+        .unwrap_or(authority);
+    let host = if let Some(inner) = authority.strip_prefix('[') {
+        format!("[{}]", inner.split_once(']').map(|(host, _)| host)?)
+    } else {
+        authority.split(':').next()?.to_owned()
+    };
+    (!host.is_empty()).then(|| host.to_lowercase())
+}
+
+fn is_extension_id(app_id: &str) -> bool {
+    app_id.ends_with(".Locale") || app_id.ends_with(".Debug") || app_id.ends_with(".Sources")
 }
 
 fn truncate(text: &str, max_chars: usize) -> String {
@@ -3156,7 +4914,6 @@ mod tests {
     use super::*;
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
-    use fbi_test_support::write_fake_flatpak;
 
     fn wait_for(harness: &mut Harness<'_, FbiApp>, what: &str, check: impl Fn(&FbiApp) -> bool) {
         for _ in 0..400 {
@@ -3183,9 +4940,37 @@ mod tests {
         );
     }
 
-    #[test]
-    fn gui_flow_select_preflight_install() {
-        let dir = tempfile::tempdir().unwrap();
+    // G4: Critical permissions must be acknowledged before Install is enabled.
+    fn ack_critical(harness: &mut egui_kittest::Harness<'_, FbiApp>) {
+        let critical: Vec<String> = harness
+            .state()
+            .preflight_modal
+            .as_ref()
+            .map(|modal| {
+                modal
+                    .report
+                    .actionable_apps()
+                    .into_iter()
+                    .filter(|app| {
+                        app.permission_risks
+                            .iter()
+                            .any(|risk| risk.tier == fbi_core::RiskTier::Critical)
+                    })
+                    .map(|app| app.app_id.as_str().to_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for app_id in critical {
+            harness
+                .get_by_label(&format!(
+                    "I understand the Critical permissions of {app_id}"
+                ))
+                .click_accesskit();
+        }
+        harness.step();
+    }
+
+    fn gui_harness(dir: &tempfile::TempDir) -> (egui_kittest::Harness<'static, FbiApp>, PathBuf) {
         let paths = AppPaths {
             config_dir: dir.path().join("config"),
             cache_dir: dir.path().join("cache"),
@@ -3198,28 +4983,19 @@ mod tests {
         )
         .unwrap();
         let log = dir.path().join("flatpak.log");
-        let script = format!(
-            r#"printf '%s\n' "$*" >> '{log}'
-case " $* " in
-  *" --version "*) echo "Flatpak 1.16.0" ;;
-  *" --updates "*) ;;
-  *" remote-ls "*) printf 'org.gimp.GIMP\tGIMP\tImage editor\t2.10.38\t35.4 MB\norg.videolan.VLC\tVLC\tVideo player\t3.0.20\t20.0 MB\n' ;;
-  *" list --runtime "*) printf 'org.freedesktop.Platform\tFreedesktop Platform\t24.08\tflathub\tx86_64\t24.08\n' ;;
-  *" list --app "*) ;;
-  *" remotes --columns=name,title,url "*) printf 'flathub\tFlathub\thttps://dl.flathub.org/repo/\n' ;;
-  *" remotes "*) printf 'flathub\n' ;;
-  *" remote-info "*) printf 'ID: org.gimp.GIMP\nVersion: 2.10.38\nDownload Size: 35.4 MB\nInstalled Size: 150.2 MB\nRuntime: org.gnome.Platform/x86_64/46\nPermissions:\n --socket=wayland\n' ;;
-  *" update --appstream "*) echo "updated" ;;
-  *" install "*) echo "Installing app..." ;;
-esac
-exit 0"#,
-            log = log.display()
-        );
-        let exe = write_fake_flatpak(dir.path(), &script).unwrap();
-        let mut harness = Harness::builder()
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../fbi-flatpak/tests/fixtures/1.16.0");
+        let exe = fbi_test_support::write_replay_flatpak(dir.path(), &fixtures, &log).unwrap();
+        let harness = Harness::builder()
             .with_size(egui::vec2(1400.0, 900.0))
-            .with_accessibility_check(false)
             .build_eframe(move |cc| FbiApp::with_test_paths(cc, paths, Some(exe)));
+        (harness, log)
+    }
+
+    #[test]
+    fn gui_flow_select_preflight_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut harness, log) = gui_harness(&dir);
 
         wait_for(&mut harness, "catalog and installed data", |app| {
             app.catalog.len() == 2 && !app.installed.is_empty() && !app.loading_installed
@@ -3245,6 +5021,18 @@ exit 0"#,
             app.preflight_modal.is_some()
         });
         harness.step();
+        assert!(
+            harness
+                .state()
+                .preflight_modal
+                .as_ref()
+                .is_some_and(|modal| modal
+                    .groups
+                    .iter()
+                    .any(|(remote, _)| remote.as_str() == "flathub")
+                    && modal.installation == Installation::User)
+        );
+        ack_critical(&mut harness);
         harness.get_by_label("Install 2 app(s)").click_accesskit();
         wait_for(&mut harness, "install to finish", |app| {
             !app.transaction_busy() && app.status_message.contains("Install finished successfully")
@@ -3260,5 +5048,103 @@ exit 0"#,
         let state = harness.state();
         assert!(state.log.iter().any(|line| line.contains("Installing app")));
         assert!(state.show_log);
+    }
+
+    #[test]
+    fn changing_scope_during_preflight_keeps_the_reviewed_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut harness, log) = gui_harness(&dir);
+        wait_for(&mut harness, "catalog and installed data", |app| {
+            app.catalog.len() == 2 && !app.installed.is_empty() && !app.loading_installed
+        });
+        harness.get_by_label("Select visible").click_accesskit();
+        harness.step();
+        harness.get_by_label("Install (2)").click_accesskit();
+        wait_for(&mut harness, "preflight modal", |app| {
+            app.preflight_modal.is_some()
+        });
+        harness.step();
+        // Simulate selector state changing after the review opened.
+        harness.state_mut().settings.scope = Scope::System;
+        harness.state_mut().settings.remote = RemoteName::parse("other").unwrap();
+        harness.step();
+        ack_critical(&mut harness);
+        harness.get_by_label("Install 2 app(s)").click_accesskit();
+        wait_for(&mut harness, "install to finish", |app| {
+            !app.transaction_busy() && app.status_message.contains("Install finished successfully")
+        });
+        let logged = fs::read_to_string(&log).unwrap();
+        assert!(
+            logged.lines().any(|line| line.contains(
+                "--user install --assumeyes --noninteractive -- flathub org.gimp.GIMP org.videolan.VLC"
+            )),
+            "install did not use the reviewed plan: {logged}"
+        );
+        assert!(!logged.contains("--system install"), "logged: {logged}");
+    }
+
+    #[test]
+    fn build_starts_with_catalog_loading_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths {
+            config_dir: dir.path().join("config"),
+            cache_dir: dir.path().join("cache"),
+            state_dir: dir.path().join("state"),
+        };
+        fs::create_dir_all(&paths.config_dir).unwrap();
+        let log = dir.path().join("flatpak.log");
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../fbi-flatpak/tests/fixtures/1.16.0");
+        let exe = fbi_test_support::write_replay_flatpak(dir.path(), &fixtures, &log).unwrap();
+        let app = FbiApp::build(&egui::Context::default(), paths, Some(exe));
+        assert!(
+            app.active_ops.values().any(|op| op.kind == OpKind::Refresh),
+            "startup must register the catalog refresh"
+        );
+        assert!(app.status_message.contains("Refreshing catalog"));
+        assert!(app.catalog.is_empty());
+    }
+
+    #[test]
+    fn huge_screenshot_is_downscaled_or_refused() {
+        let wide = image::RgbaImage::from_pixel(1200, 4, image::Rgba([10, 20, 30, 255]));
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(wide)
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        let decoded = decode_image_limited(&bytes, 64).unwrap();
+        assert!(decoded.width <= 64 && decoded.height <= 64);
+        assert_eq!(decoded.rgba.len(), decoded.width * decoded.height * 4);
+
+        // 20,000 px wide: the explicit width limit refuses it without a panic.
+        let giant = image::RgbaImage::from_pixel(20_000, 1, image::Rgba([1, 2, 3, 255]));
+        let mut giant_bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(giant)
+            .write_to(
+                &mut std::io::Cursor::new(&mut giant_bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        assert!(decode_image_limited(&giant_bytes, 4096).is_err());
+    }
+
+    #[test]
+    fn url_host_extracts_host_and_ignores_userinfo() {
+        assert_eq!(
+            url_host("https://dl.flathub.org/repo/a.png"),
+            Some("dl.flathub.org".to_owned())
+        );
+        assert_eq!(
+            url_host("https://user:pass@Example.org:8443/a"),
+            Some("example.org".to_owned())
+        );
+        assert_eq!(
+            url_host("https://[2001:db8::1]:443/a"),
+            Some("[2001:db8::1]".to_owned())
+        );
+        assert_eq!(url_host("not a url"), None);
     }
 }

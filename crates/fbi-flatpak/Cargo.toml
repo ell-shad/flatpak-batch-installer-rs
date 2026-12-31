@@ -13,10 +13,17 @@ fbi-core = { path = "../fbi-core", version = "1.2.0" }
 directories = "6"
 flate2 = "1"
 quick-xml = "0.41"
+# REVIEW-ROADMAP T13: log AppStream parse errors instead of failing silently.
+tracing = "0.1"
 nix = { version = "0.32", features = ["signal", "fs"] }
 tokio = { version = "1", features = ["process", "rt", "io-util", "time", "sync", "macros", "net"] }
+# REVIEW-ROADMAP T3/N1: HTTPS download of the built-in .flatpakrepo during remote repair.
+ureq = "3"
+# REVIEW-ROADMAP R1: show the SHA-256 of the GPG key in a .flatpakrepo before adding it.
+sha2 = "0.10"
+# REVIEW-ROADMAP R1: write the downloaded .flatpakrepo to a temporary file for remote-add.
+tempfile = "3"
 
 [dev-dependencies]
 fbi-test-support = { path = "../fbi-test-support", version = "1.2.0" }
-tempfile = "3"
 serde_json = "1"

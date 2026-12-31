@@ -51,9 +51,23 @@ impl RemoteName {
     }
 }
 
+/// Scheme of a validated remote URL. HTTP is accepted but must trigger an
+/// explicit warning dialog: a `.flatpakrepo` fetched over HTTP lets an attacker
+/// on the network supply the signing key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteUrlScheme {
+    Https,
+    Http,
+}
+
+fn valid_port(port: &str) -> bool {
+    !port.is_empty() && port.len() <= 5 && port.chars().all(|c| c.is_ascii_digit())
+}
+
 /// Check a remote URL entered by the user. Accepts only http(s) URLs with a
-/// host and no whitespace or control characters.
-pub fn validate_remote_url(input: &str) -> Result<(), String> {
+/// host. Rejects user information (`user:password@host`), whitespace and
+/// control characters. Supports bracketed IPv6 literals.
+pub fn validate_remote_url(input: &str) -> Result<RemoteUrlScheme, String> {
     let value = input.trim();
     if value.is_empty() {
         return Err("Remote URL is empty.".to_owned());
@@ -64,19 +78,57 @@ pub fn validate_remote_url(input: &str) -> Result<(), String> {
     if value.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err("Remote URL contains whitespace or control characters.".to_owned());
     }
-    let rest = if let Some(rest) = value.strip_prefix("https://") {
-        rest
+    let (scheme, rest) = if let Some(rest) = value.strip_prefix("https://") {
+        (RemoteUrlScheme::Https, rest)
     } else if let Some(rest) = value.strip_prefix("http://") {
-        rest
+        (RemoteUrlScheme::Http, rest)
     } else {
         return Err("Remote URL must start with https:// or http://.".to_owned());
     };
-    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host_part = host.split(':').next().unwrap_or("");
-    if host_part.is_empty() {
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
         return Err("Remote URL has no host.".to_owned());
     }
-    Ok(())
+    if authority.contains('@') {
+        return Err(
+            "Remote URL must not contain user information (user:password@host).".to_owned(),
+        );
+    }
+    if let Some(inner) = authority.strip_prefix('[') {
+        let Some((v6, after)) = inner.split_once(']') else {
+            return Err("Remote URL has an invalid IPv6 host.".to_owned());
+        };
+        if v6.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err("Remote URL has an invalid IPv6 host.".to_owned());
+        }
+        if let Some(port) = after.strip_prefix(':') {
+            if !valid_port(port) {
+                return Err("Remote URL has an invalid port.".to_owned());
+            }
+        } else if !after.is_empty() {
+            return Err("Remote URL has an invalid IPv6 host.".to_owned());
+        }
+        return Ok(scheme);
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    if let Some(port) = port
+        && !valid_port(port)
+    {
+        return Err("Remote URL has an invalid port.".to_owned());
+    }
+    if host.is_empty() {
+        return Err("Remote URL has no host.".to_owned());
+    }
+    if !host
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    {
+        return Err("Remote URL has an invalid host.".to_owned());
+    }
+    Ok(scheme)
 }
 
 impl Default for RemoteName {
@@ -127,12 +179,33 @@ mod tests {
 
     #[test]
     fn validates_remote_urls() {
-        assert!(validate_remote_url("https://dl.flathub.org/repo/flathub.flatpakrepo").is_ok());
-        assert!(validate_remote_url("http://example.org/repo").is_ok());
+        assert_eq!(
+            validate_remote_url("https://dl.flathub.org/repo/flathub.flatpakrepo"),
+            Ok(RemoteUrlScheme::Https)
+        );
+        assert_eq!(
+            validate_remote_url("http://example.org/repo"),
+            Ok(RemoteUrlScheme::Http)
+        );
         assert!(validate_remote_url("--assumeyes").is_err());
         assert!(validate_remote_url("file:///tmp/repo").is_err());
         assert!(validate_remote_url("https://").is_err());
         assert!(validate_remote_url("https://example.org/repo with space").is_err());
         assert!(validate_remote_url("").is_err());
+        // User information is rejected.
+        assert!(validate_remote_url("https://user:pass@example.org/repo").is_err());
+        assert!(validate_remote_url("https://user@example.org/repo").is_err());
+        // IPv6 literals with and without a port.
+        assert_eq!(
+            validate_remote_url("https://[2001:db8::1]/repo"),
+            Ok(RemoteUrlScheme::Https)
+        );
+        assert_eq!(
+            validate_remote_url("https://[2001:db8::1]:8443/repo"),
+            Ok(RemoteUrlScheme::Https)
+        );
+        assert!(validate_remote_url("https://[2001:db8::1/repo").is_err());
+        assert!(validate_remote_url("https://[bad]/repo").is_err());
+        assert!(validate_remote_url("https://[2001:db8::1]:port/repo").is_err());
     }
 }

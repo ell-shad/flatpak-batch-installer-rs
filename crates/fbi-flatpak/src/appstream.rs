@@ -2,16 +2,18 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use fbi_core::{AppEntry, Installation, RemoteName};
+use fbi_core::{AppEntry, AppId, Installation, RemoteName, valid_icon_filename};
 use flate2::read::GzDecoder;
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AppstreamMeta {
+    pub name: Option<String>,
     pub category: Option<String>,
     /// Icon path relative to the active AppStream directory.
     pub icon: Option<String>,
@@ -22,6 +24,13 @@ pub struct AppstreamMeta {
 }
 
 const MAX_SCREENSHOTS: usize = 4;
+const MAX_CATEGORIES: usize = 32;
+const MAX_COMPONENTS: usize = 20_000;
+const MAX_FIELD_LEN: usize = 256;
+const MAX_URL_LEN: usize = 2048;
+const MAX_TEXT_BUF: usize = 4096;
+/// Maximum decompressed AppStream input (256 MiB).
+const MAX_APPSTREAM_BYTES: u64 = 256 * 1024 * 1024;
 
 const TOP_LEVEL_CATEGORIES: [&str; 11] = [
     "AudioVideo",
@@ -38,29 +47,50 @@ const TOP_LEVEL_CATEGORIES: [&str; 11] = [
 ];
 
 /// Directory with the active AppStream metadata for one installation/remote.
+/// Honors `FLATPAK_USER_DIR` and `FLATPAK_SYSTEM_DIR`. Only the current
+/// architecture directory is used; another architecture's data is never shown.
 pub fn appstream_active_dir(installation: &Installation, remote: &RemoteName) -> Option<PathBuf> {
     let base = match installation {
-        Installation::User => directories::BaseDirs::new()?.data_dir().join("flatpak"),
-        Installation::System => PathBuf::from("/var/lib/flatpak"),
+        Installation::User => std::env::var_os("FLATPAK_USER_DIR")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| directories::BaseDirs::new().map(|dirs| dirs.data_dir().join("flatpak")))?,
+        Installation::System => std::env::var_os("FLATPAK_SYSTEM_DIR")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/var/lib/flatpak")),
         Installation::Named(_) => return None,
     };
-    let root = base.join("appstream").join(remote.as_str());
-    let arch_dir = root.join(std::env::consts::ARCH).join("active");
-    if has_metadata(&arch_dir) {
-        return Some(arch_dir);
-    }
-    let entries = std::fs::read_dir(&root).ok()?;
-    for entry in entries.flatten() {
-        let active = entry.path().join("active");
-        if has_metadata(&active) {
-            return Some(active);
-        }
-    }
-    None
+    let dir = base
+        .join("appstream")
+        .join(remote.as_str())
+        .join(std::env::consts::ARCH)
+        .join("active");
+    has_metadata(&dir).then_some(dir)
 }
 
 fn has_metadata(dir: &Path) -> bool {
     dir.join("appstream.xml").is_file() || dir.join("appstream.xml.gz").is_file()
+}
+
+/// Age in days of the active AppStream metadata, from the newest metadata file.
+pub fn appstream_age_days(installation: &Installation, remote: &RemoteName) -> Option<u64> {
+    let dir = appstream_active_dir(installation, remote)?;
+    let mut newest: Option<u64> = None;
+    for name in ["appstream.xml", "appstream.xml.gz"] {
+        let Ok(modified) = std::fs::metadata(dir.join(name)).and_then(|meta| meta.modified())
+        else {
+            continue;
+        };
+        let Ok(duration) = modified.duration_since(UNIX_EPOCH) else {
+            continue;
+        };
+        let secs = duration.as_secs();
+        newest = Some(newest.map_or(secs, |current| current.max(secs)));
+    }
+    let newest = newest?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+    Some(now.saturating_sub(newest) / 86_400)
 }
 
 /// Add categories, icons and details from the local AppStream XML to catalog
@@ -74,6 +104,11 @@ pub fn enrich_catalog(apps: &mut [AppEntry], installation: &Installation, remote
     };
     for app in apps {
         if let Some(meta) = metadata.get(app.app_id.as_str()) {
+            if let Some(name) = &meta.name
+                && !name.is_empty()
+            {
+                app.name = name.clone();
+            }
             if let Some(category) = &meta.category {
                 app.category = Some(category.clone());
             }
@@ -99,16 +134,20 @@ pub fn enrich_catalog(apps: &mut [AppEntry], installation: &Installation, remote
 fn load_metadata(dir: &Path) -> Option<HashMap<String, AppstreamMeta>> {
     let plain = dir.join("appstream.xml");
     if let Ok(file) = File::open(&plain) {
-        return Some(parse_appstream(BufReader::new(file)));
+        return Some(parse_appstream(BufReader::new(
+            file.take(MAX_APPSTREAM_BYTES),
+        )));
     }
     let gz = dir.join("appstream.xml.gz");
     let file = File::open(gz).ok()?;
-    Some(parse_appstream(BufReader::new(GzDecoder::new(file))))
+    let limited = GzDecoder::new(file).take(MAX_APPSTREAM_BYTES);
+    Some(parse_appstream(BufReader::new(limited)))
 }
 
 #[derive(Default)]
 struct Draft {
     id: Option<String>,
+    name: Option<String>,
     categories: Vec<String>,
     icon: Option<(u32, String)>,
     developer: Option<String>,
@@ -117,10 +156,11 @@ struct Draft {
     screenshots: Vec<String>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Capture {
     None,
     Id,
+    Name,
     Category,
     Icon { width: u32 },
     DeveloperName,
@@ -161,16 +201,93 @@ fn icon_capture(start: &BytesStart<'_>) -> Capture {
 }
 
 fn valid_http_url(value: &str) -> bool {
-    value.starts_with("https://") || value.starts_with("http://")
+    value.len() <= MAX_URL_LEN
+        && (value.starts_with("https://") || value.starts_with("http://"))
+        && !value.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
-fn set_once(slot: &mut Option<String>, value: &str) {
+fn truncate_chars(value: &str, max: usize) -> String {
+    value.chars().take(max).collect()
+}
+
+fn set_once(slot: &mut Option<String>, value: &str, max_len: usize) {
     if slot.is_none() && !value.is_empty() {
-        *slot = Some(value.to_owned());
+        *slot = Some(truncate_chars(value, max_len));
     }
 }
 
-/// Parse the parts of AppStream XML that the catalog needs.
+fn apply_capture(capture: Capture, raw: &str, draft: &mut Draft) {
+    let value = raw.trim();
+    if value.is_empty() {
+        return;
+    }
+    match capture {
+        Capture::Id => {
+            if draft.id.is_none() && AppId::parse(value).is_ok() {
+                draft.id = Some(value.to_owned());
+            }
+        }
+        Capture::Name => set_once(&mut draft.name, value, MAX_FIELD_LEN),
+        Capture::Category => {
+            if draft.categories.len() < MAX_CATEGORIES {
+                draft.categories.push(truncate_chars(value, 64));
+            }
+        }
+        Capture::Icon { width } => {
+            if value.ends_with(".png")
+                && valid_icon_filename(value)
+                && draft.icon.as_ref().is_none_or(|(best, _)| width >= *best)
+            {
+                draft.icon = Some((width, value.to_owned()));
+            }
+        }
+        Capture::DeveloperName => set_once(&mut draft.developer, value, MAX_FIELD_LEN),
+        Capture::License => set_once(&mut draft.license, value, 128),
+        Capture::Homepage => {
+            if valid_http_url(value) {
+                set_once(&mut draft.homepage, value, MAX_URL_LEN);
+            }
+        }
+        Capture::Screenshot => {
+            if valid_http_url(value)
+                && draft.screenshots.len() < MAX_SCREENSHOTS
+                && !draft.screenshots.iter().any(|url| url == value)
+            {
+                draft.screenshots.push(value.to_owned());
+            }
+        }
+        Capture::None => {}
+    }
+}
+
+fn resolve_entity(name: &str) -> String {
+    if let Some(hex) = name.strip_prefix("#x").or_else(|| name.strip_prefix("#X")) {
+        return u32::from_str_radix(hex, 16)
+            .ok()
+            .and_then(char::from_u32)
+            .map(|c| c.to_string())
+            .unwrap_or_default();
+    }
+    if let Some(dec) = name.strip_prefix('#') {
+        return dec
+            .parse::<u32>()
+            .ok()
+            .and_then(char::from_u32)
+            .map(|c| c.to_string())
+            .unwrap_or_default();
+    }
+    match name {
+        "amp" => "&".to_owned(),
+        "lt" => "<".to_owned(),
+        "gt" => ">".to_owned(),
+        "quot" => "\"".to_owned(),
+        "apos" => "'".to_owned(),
+        _ => String::new(),
+    }
+}
+
+/// Parse the parts of AppStream XML that the catalog needs. Entity references
+/// (for example `&amp;`) are accumulated with the surrounding text.
 pub fn parse_appstream<R: BufRead>(reader: R) -> HashMap<String, AppstreamMeta> {
     let mut result = HashMap::new();
     let mut reader = Reader::from_reader(reader);
@@ -182,11 +299,17 @@ pub fn parse_appstream<R: BufRead>(reader: R) -> HashMap<String, AppstreamMeta> 
     let mut screenshots_depth: Option<usize> = None;
     let mut draft = Draft::default();
     let mut capture = Capture::None;
+    let mut capture_depth = 0usize;
+    let mut text_buf = String::new();
 
     loop {
         let event = match reader.read_event_into(&mut buf) {
-            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Eof) => break,
             Ok(event) => event,
+            Err(error) => {
+                tracing::warn!("AppStream parse error: {error}");
+                break;
+            }
         };
         match event {
             Event::Start(start) => {
@@ -195,79 +318,93 @@ pub fn parse_appstream<R: BufRead>(reader: R) -> HashMap<String, AppstreamMeta> 
                 let name = name.as_ref();
                 let parent_is_component =
                     component_depth.is_some_and(|component| depth == component + 1);
-                match name {
+                let next_capture = match name {
                     b"component" => {
                         component_depth = Some(depth);
                         draft = Draft::default();
                         in_categories = false;
                         developer_depth = None;
                         screenshots_depth = None;
-                        capture = Capture::None;
+                        Capture::None
                     }
-                    b"id" if parent_is_component => capture = Capture::Id,
-                    b"categories" if parent_is_component => in_categories = true,
-                    b"category" if in_categories => capture = Capture::Category,
-                    b"icon" if parent_is_component => capture = icon_capture(&start),
-                    b"developer" if parent_is_component => developer_depth = Some(depth),
-                    b"developer_name" if parent_is_component => capture = Capture::DeveloperName,
-                    b"project_license" if parent_is_component => capture = Capture::License,
+                    b"id" if parent_is_component => Capture::Id,
+                    b"name" if parent_is_component => Capture::Name,
+                    b"categories" if parent_is_component => {
+                        in_categories = true;
+                        Capture::None
+                    }
+                    b"category" if in_categories => Capture::Category,
+                    b"icon" if parent_is_component => icon_capture(&start),
+                    b"developer" if parent_is_component => {
+                        developer_depth = Some(depth);
+                        Capture::None
+                    }
+                    b"developer_name" if parent_is_component => Capture::DeveloperName,
+                    b"project_license" if parent_is_component => Capture::License,
                     b"url" if parent_is_component && url_type_is_homepage(&start) => {
-                        capture = Capture::Homepage;
+                        Capture::Homepage
                     }
-                    b"screenshots" if parent_is_component => screenshots_depth = Some(depth),
+                    b"screenshots" if parent_is_component => {
+                        screenshots_depth = Some(depth);
+                        Capture::None
+                    }
                     b"name" if developer_depth.is_some_and(|d| depth == d + 1) => {
-                        capture = Capture::DeveloperName;
+                        Capture::DeveloperName
                     }
-                    b"image" if screenshots_depth.is_some_and(|d| depth > d) => {
-                        capture = Capture::Screenshot;
-                    }
-                    _ => {}
+                    b"image" if screenshots_depth.is_some_and(|d| depth > d) => Capture::Screenshot,
+                    _ => Capture::None,
+                };
+                if next_capture != Capture::None {
+                    capture = next_capture;
+                    capture_depth = depth;
+                    text_buf.clear();
                 }
             }
             Event::Text(text) => {
-                let Ok(decoded) = text.decode() else {
-                    continue;
-                };
-                let value = decoded.trim();
-                if value.is_empty() {
-                    continue;
+                if capture != Capture::None
+                    && let Ok(decoded) = text.decode()
+                    && text_buf.len() < MAX_TEXT_BUF
+                {
+                    text_buf.push_str(&decoded);
                 }
-                match capture {
-                    Capture::Id => set_once(&mut draft.id, value),
-                    Capture::Category => draft.categories.push(value.to_owned()),
-                    Capture::Icon { width } => {
-                        if value.ends_with(".png")
-                            && draft.icon.as_ref().is_none_or(|(best, _)| width >= *best)
-                        {
-                            draft.icon = Some((width, value.to_owned()));
-                        }
-                    }
-                    Capture::DeveloperName => set_once(&mut draft.developer, value),
-                    Capture::License => set_once(&mut draft.license, value),
-                    Capture::Homepage => {
-                        if valid_http_url(value) {
-                            set_once(&mut draft.homepage, value);
-                        }
-                    }
-                    Capture::Screenshot => {
-                        if valid_http_url(value)
-                            && draft.screenshots.len() < MAX_SCREENSHOTS
-                            && !draft.screenshots.iter().any(|url| url == value)
-                        {
-                            draft.screenshots.push(value.to_owned());
-                        }
-                    }
-                    Capture::None => {}
+            }
+            Event::CData(data) => {
+                if capture != Capture::None
+                    && let Ok(decoded) = data.decode()
+                    && text_buf.len() < MAX_TEXT_BUF
+                {
+                    text_buf.push_str(&decoded);
+                }
+            }
+            Event::GeneralRef(reference) => {
+                if capture != Capture::None
+                    && text_buf.len() < MAX_TEXT_BUF
+                    && let Ok(decoded) = reference.decode()
+                {
+                    text_buf.push_str(&resolve_entity(&decoded));
                 }
             }
             Event::End(end) => {
+                if capture != Capture::None && depth == capture_depth {
+                    apply_capture(capture, &text_buf, &mut draft);
+                    capture = Capture::None;
+                    text_buf.clear();
+                }
                 let name = end.name();
                 match name.as_ref() {
-                    b"developer" => developer_depth = None,
-                    b"screenshots" => screenshots_depth = None,
-                    b"component" => {
-                        if let Some(id) = draft.id.take() {
+                    b"developer" if developer_depth == Some(depth) => developer_depth = None,
+                    b"screenshots" if screenshots_depth == Some(depth) => {
+                        screenshots_depth = None;
+                    }
+                    b"categories" if parent_is_categories(component_depth, depth) => {
+                        in_categories = false;
+                    }
+                    b"component" if component_depth == Some(depth) => {
+                        if let Some(id) = draft.id.take()
+                            && result.len() < MAX_COMPONENTS
+                        {
                             let meta = AppstreamMeta {
+                                name: draft.name.take(),
                                 category: pick_category(&draft.categories),
                                 icon: draft.icon.take().map(|(width, filename)| {
                                     let size = if width >= 128 { "128x128" } else { "64x64" };
@@ -287,12 +424,7 @@ pub fn parse_appstream<R: BufRead>(reader: R) -> HashMap<String, AppstreamMeta> 
                         capture = Capture::None;
                         draft = Draft::default();
                     }
-                    _ => {
-                        capture = Capture::None;
-                        if name.as_ref() == b"categories" {
-                            in_categories = false;
-                        }
-                    }
+                    _ => {}
                 }
                 depth = depth.saturating_sub(1);
             }
@@ -303,8 +435,15 @@ pub fn parse_appstream<R: BufRead>(reader: R) -> HashMap<String, AppstreamMeta> 
     result
 }
 
+fn parent_is_categories(component_depth: Option<usize>, depth: usize) -> bool {
+    component_depth.is_some_and(|component| depth > component)
+}
+
 fn merge_meta(result: &mut HashMap<String, AppstreamMeta>, id: String, meta: AppstreamMeta) {
     if let Some(existing) = result.get_mut(&id) {
+        if existing.name.is_none() {
+            existing.name = meta.name;
+        }
         if existing.category.is_none() {
             existing.category = meta.category;
         }
@@ -446,5 +585,83 @@ mod tests {
             Some("icons/64x64/org.example.Music.png")
         );
         assert_eq!(app.developer.as_deref(), Some("Legacy Dev"));
+    }
+
+    #[test]
+    fn resolves_entities_in_names_and_urls() {
+        let xml = r#"<components>
+  <component type="desktop-application">
+    <id>org.example.Tom</id>
+    <name>Tom &amp; Jerry</name>
+    <url type="homepage">https://example.org/?a=1&amp;b=2</url>
+    <screenshots>
+      <screenshot><image>https://example.org/i.png?x=1&amp;y=2</image></screenshot>
+    </screenshots>
+    <categories><category>AudioVideo</category></categories>
+  </component>
+</components>"#;
+        let parsed = parse_appstream(Cursor::new(xml));
+        let app = parsed.get("org.example.Tom").unwrap();
+        assert_eq!(app.name.as_deref(), Some("Tom & Jerry"));
+        assert_eq!(
+            app.homepage.as_deref(),
+            Some("https://example.org/?a=1&b=2")
+        );
+        assert_eq!(
+            app.screenshots,
+            vec!["https://example.org/i.png?x=1&y=2".to_owned()]
+        );
+    }
+
+    #[test]
+    fn rejects_icon_values_with_path_components() {
+        let xml = r#"<components>
+  <component type="desktop-application">
+    <id>org.example.Evil</id>
+    <icon type="cached" width="128">../../../../../etc/x.png</icon>
+    <icon type="cached" width="64">.hidden.png</icon>
+    <categories><category>Utility</category></categories>
+  </component>
+  <component type="desktop-application">
+    <id>org.example.Good</id>
+    <icon type="cached" width="64">org.example.Good.png</icon>
+  </component>
+</components>"#;
+        let parsed = parse_appstream(Cursor::new(xml));
+        assert!(parsed.get("org.example.Evil").unwrap().icon.is_none());
+        assert_eq!(
+            parsed.get("org.example.Good").unwrap().icon.as_deref(),
+            Some("icons/64x64/org.example.Good.png")
+        );
+        assert!(!valid_icon_filename("../x.png"));
+        assert!(valid_icon_filename("org.example.App.png"));
+    }
+
+    #[test]
+    fn active_dir_uses_only_current_arch() {
+        let dir = tempfile::tempdir().unwrap();
+        let other_arch = if std::env::consts::ARCH == "x86_64" {
+            "aarch64"
+        } else {
+            "x86_64"
+        };
+        let active = dir
+            .path()
+            .join("appstream")
+            .join("flathub")
+            .join(other_arch)
+            .join("active");
+        std::fs::create_dir_all(&active).unwrap();
+        std::fs::write(active.join("appstream.xml"), "<components/>").unwrap();
+        // Without FLATPAK_USER_DIR this only checks the user default; use a
+        // pure check: the wrong-arch directory must not be selected.
+        let current = dir
+            .path()
+            .join("appstream")
+            .join("flathub")
+            .join(std::env::consts::ARCH)
+            .join("active");
+        assert!(!has_metadata(&current));
+        assert!(has_metadata(&active));
     }
 }

@@ -11,13 +11,19 @@ matrix and phases.
 2. **Typed argv only.** `fbi-flatpak` is the only crate that spawns processes.
    Never use `sh -c`, never interpolate strings into commands. Application
    IDs must pass through `AppId`; every command carries an explicit scope flag.
-3. **Explicit safety flags.** Install/uninstall/update use
-   `--noninteractive --assumeyes`; positional arguments follow `--`.
-   Never pass `--delete-data`.
+3. **Explicit safety flags.** Install/uninstall/update use `--assumeyes`;
+   user scope also uses `--noninteractive`. System and named installations omit
+   `--noninteractive` so Flatpak can show a polkit password dialog; child stdin
+   stays null. Positional arguments follow `--`. Never pass `--delete-data`.
+   (Amended by REVIEW-ROADMAP T5: `--noninteractive` makes the system helper
+   check polkit without user interaction, so no password dialog can appear.)
 4. **Validation at every boundary.** Catalog text, Flatpak output, selection
    files and cache are untrusted. Validate with the same constructors.
-   Selection files read both JSON formats (legacy array and versioned object)
-   and always write the legacy array. Size, entry and query caps apply.
+   Selection files read the legacy JSON array and schema 1 and 2 objects and
+   write schema 2 (`{"schema": 2, "apps": [{"remote", "id"}]}`) for JSON;
+   text files stay one entry per line. Size, entry and query caps apply.
+   (Amended by REVIEW-ROADMAP R6: selections carry the remote for all-remotes
+   catalogs.)
 5. **Supervised processes.** Child stdin is null; machine-readable calls pin
    `LC_ALL=C.UTF-8`. Streaming output uses a bounded channel. Cancel sends
    SIGTERM to the child process group, waits 5 seconds, then sends SIGKILL.

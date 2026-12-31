@@ -1,0 +1,8 @@
+[Application]
+name=org.videolan.VLC
+runtime=org.freedesktop.Platform/x86_64/24.08
+command=vlc
+
+[Context]
+shared=network;
+sockets=wayland;

@@ -27,15 +27,23 @@ pub fn classify_flatpak_error(
     let trimmed = stderr.trim();
     let low = trimmed.to_lowercase();
     let scope = installation.scope().unwrap_or(Scope::User);
+    if is_unknown_option(trimmed) {
+        return FlatpakError::Other(trimmed.to_owned());
+    }
     if (low.contains("not found") && low.contains("remote")) || low.contains("no remote named") {
         return FlatpakError::RemoteMissing {
             scope,
             remote: remote.as_str().to_owned(),
         };
     }
+    // Signature and key failures: match specific phrases, not the bare word
+    // "signature" (a release file may mention it in an unrelated message).
     if low.contains("public key not found")
-        || low.contains("check signature")
-        || low.contains("signature")
+        || low.contains("can't check signature")
+        || low.contains("cannot check signature")
+        || low.contains("no summary signatures found")
+        || low.contains("gpg verification") && low.contains("fail")
+        || low.contains("signature verification failed")
         || (low.contains("gpg") && (low.contains("error") || low.contains("fail")))
     {
         return FlatpakError::RemoteBroken {
@@ -43,22 +51,42 @@ pub fn classify_flatpak_error(
             detail: trimmed.to_owned(),
         };
     }
+    // Missing ref in the remote (e.g. `No such ref ... in remote`).
+    if is_missing_ref(trimmed) {
+        return FlatpakError::InvalidRef(trimmed.to_owned());
+    }
     if low.contains("multiple installations") || low.contains("found in multiple") {
         return FlatpakError::AmbiguousInstallation {
             remote: remote.as_str().to_owned(),
         };
     }
-    if low.contains("permission") || low.contains("denied") {
+    // Authentication and permission failures. The phrases are ordered from
+    // most to least specific.
+    if low.contains("not allowed for user")
+        || low.contains("authorization error")
+        || low.contains("not authorized")
+        || low.contains("permission denied")
+        || low.contains("operation not permitted")
+        || low.contains("access denied")
+    {
         return FlatpakError::PermissionDenied(trimmed.to_owned());
     }
-    if low.contains("network")
+    // Network failures: specific error phrases, not the bare word
+    // "connection" (which also appears in unrelated bus messages).
+    if low.contains("network is unreachable")
+        || low.contains("network error")
         || low.contains("couldn't resolve")
-        || low.contains("connection")
+        || low.contains("could not resolve")
+        || low.contains("temporary failure in name resolution")
         || low.contains("failed to download")
+        || low.contains("connection timed out")
+        || low.contains("connection refused")
+        || low.contains("couldn't connect")
+        || low.contains("could not connect")
     {
         return FlatpakError::Network(trimmed.to_owned());
     }
-    if low.contains("no space") || low.contains("disk full") {
+    if low.contains("no space left") || low.contains("no space") || low.contains("disk full") {
         return FlatpakError::DiskFull(trimmed.to_owned());
     }
     if trimmed.is_empty() {
@@ -124,5 +152,72 @@ mod tests {
         );
         assert!(matches!(broken, FlatpakError::RemoteBroken { .. }));
         assert!(broken.hint().unwrap().contains("Repair remote"));
+
+        for stderr in [
+            "error: Flatpak system operation Install not allowed for user",
+            "Authorization error: not authorized",
+        ] {
+            let error = classify_flatpak_error(stderr, &Installation::System, &remote);
+            assert!(matches!(error, FlatpakError::PermissionDenied(_)));
+            assert!(error.hint().unwrap().contains("administrator password"));
+        }
+    }
+
+    #[test]
+    fn fixture_errors_are_classified_in_order() {
+        let remote = RemoteName::flathub();
+        let gpg = include_str!("../tests/fixtures/1.16.0/errors/gpg-failure.txt");
+        assert!(matches!(
+            classify_flatpak_error(gpg, &Installation::User, &remote),
+            FlatpakError::RemoteBroken { .. }
+        ));
+        let missing_remote = include_str!("../tests/fixtures/1.16.0/errors/missing-remote.txt");
+        assert!(matches!(
+            classify_flatpak_error(missing_remote, &Installation::User, &remote),
+            FlatpakError::RemoteMissing {
+                scope: Scope::User,
+                ..
+            }
+        ));
+        let unknown = include_str!("../tests/fixtures/1.16.0/errors/unknown-option.txt");
+        assert!(matches!(
+            classify_flatpak_error(unknown, &Installation::User, &remote),
+            FlatpakError::Other(_)
+        ));
+        let missing_ref = include_str!("../tests/fixtures/1.16.0/errors/missing-ref.txt");
+        assert!(matches!(
+            classify_flatpak_error(missing_ref, &Installation::User, &remote),
+            FlatpakError::InvalidRef(_)
+        ));
+        // Old 1.14 fixtures classify the same way.
+        let gpg_old = include_str!("../tests/fixtures/1.14.6/errors/gpg-failure.txt");
+        assert!(matches!(
+            classify_flatpak_error(gpg_old, &Installation::User, &remote),
+            FlatpakError::RemoteBroken { .. }
+        ));
+    }
+
+    #[test]
+    fn broad_words_alone_do_not_misclassify() {
+        let remote = RemoteName::flathub();
+        for stderr in [
+            "error: app has an invalid signature note in its summary",
+            "error: check your permissions in the app settings",
+            "error: D-Bus connection closed",
+        ] {
+            assert!(matches!(
+                classify_flatpak_error(stderr, &Installation::User, &remote),
+                FlatpakError::Other(_)
+            ));
+        }
+        // Ordered: a disk error wins over a network word in the same message.
+        assert!(matches!(
+            classify_flatpak_error(
+                "error: failed to download: no space left on device",
+                &Installation::User,
+                &remote
+            ),
+            FlatpakError::Network(_)
+        ));
     }
 }

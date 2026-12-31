@@ -1,7 +1,7 @@
 //! Catalog cache: schema-versioned, TTL, atomic writes, corrupt-cache safe.
 
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -34,6 +34,8 @@ struct CachedApp {
     homepage: Option<String>,
     #[serde(default)]
     screenshots: Vec<String>,
+    #[serde(default)]
+    remote: Option<crate::remote::RemoteName>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -87,11 +89,14 @@ pub fn load_cache(path: &Path, now: Option<u64>) -> Option<CachedCatalog> {
             category: app.category,
             version: app.version,
             download_size: app.download_size,
-            icon: app.icon,
+            icon: app
+                .icon
+                .filter(|icon| crate::model::valid_cached_icon_path(icon)),
             developer: app.developer,
             license: app.license,
             homepage: app.homepage,
             screenshots: app.screenshots,
+            remote: app.remote,
         })
         .collect();
     Some(CachedCatalog {
@@ -122,10 +127,20 @@ pub fn save_cache(path: &Path, apps: &[AppEntry], fetched_at: u64) -> Result<(),
                 license: app.license.clone(),
                 homepage: app.homepage.clone(),
                 screenshots: app.screenshots.clone(),
+                remote: app.remote.clone(),
             })
             .collect(),
     };
     let text = serde_json::to_string(&file).map_err(std::io::Error::other)?;
+    if text.len() > MAX_CACHE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "catalog cache is too large ({} bytes; limit {MAX_CACHE_BYTES})",
+                text.len()
+            ),
+        ));
+    }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -141,6 +156,21 @@ pub fn save_cache(path: &Path, apps: &[AppEntry], fetched_at: u64) -> Result<(),
 
 pub fn now_unix_secs() -> u64 {
     now_secs()
+}
+
+/// Cache file keyed by installation scope and remote (REVIEW-ROADMAP T11).
+pub fn cache_path_for(
+    cache_dir: &Path,
+    installation: &crate::scope::Installation,
+    remote: Option<&crate::remote::RemoteName>,
+) -> PathBuf {
+    let scope = match installation {
+        crate::scope::Installation::User => "user".to_owned(),
+        crate::scope::Installation::System => "system".to_owned(),
+        crate::scope::Installation::Named(name) => format!("named-{name}"),
+    };
+    let remote = remote.map(|remote| remote.as_str()).unwrap_or("all");
+    cache_dir.join(format!("catalog-{scope}-{remote}.json"))
 }
 
 #[cfg(test)]
@@ -161,6 +191,7 @@ mod tests {
             license: Some("MIT".to_owned()),
             homepage: Some("https://example.org".to_owned()),
             screenshots: vec!["https://example.org/shot1.png".to_owned()],
+            remote: Some(crate::RemoteName::flathub()),
         }
     }
 
@@ -200,5 +231,28 @@ mod tests {
         .unwrap();
         assert!(load_cache(&path, None).is_none());
         assert!(load_cache(&dir.path().join("missing.json"), None).is_none());
+    }
+
+    #[test]
+    fn rejects_traversal_icons_from_cache_and_oversized_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("catalog.json");
+        let mut bad = entry("org.a.App");
+        bad.icon = Some("icons/64x64/../../../../../etc/x.png".to_owned());
+        save_cache(&path, &[bad.clone()], 1).unwrap();
+        let loaded = load_cache(&path, None).unwrap();
+        assert!(loaded.apps[0].icon.is_none());
+        assert!(crate::model::valid_cached_icon_path(
+            "icons/64x64/org.a.App.png"
+        ));
+
+        // Oversized catalogs are refused on save, not written then ignored.
+        let mut huge = Vec::new();
+        for index in 0..40_000 {
+            let mut item = entry(&format!("org.example.App{index}"));
+            item.summary = "x".repeat(250);
+            huge.push(item);
+        }
+        assert!(save_cache(&path, &huge, 1).is_err());
     }
 }

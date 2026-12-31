@@ -18,6 +18,8 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 fbi-core = { path = "../fbi-core", version = "1.2.0" }
 fbi-flatpak = { path = "../fbi-flatpak", version = "1.2.0" }
 rfd = "0.18"
+# REVIEW-ROADMAP R1: temporary file for adding a remote from a .flatpakrepo.
+tempfile = "3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
@@ -30,7 +32,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 [dev-dependencies]
 egui_kittest = { version = "0.38", features = ["eframe"] }
 fbi-test-support = { path = "../fbi-test-support", version = "1.2.0" }
-tempfile = "3"
 
 [[bin]]
 name = "flatpak-batch-installer"

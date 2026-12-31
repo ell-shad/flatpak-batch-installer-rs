@@ -126,6 +126,7 @@ mod tests {
             license: None,
             homepage: None,
             screenshots: Vec::new(),
+            remote: None,
         }
     }
 

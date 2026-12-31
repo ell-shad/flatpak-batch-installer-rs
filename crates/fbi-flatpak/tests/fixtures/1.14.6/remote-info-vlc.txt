@@ -1,0 +1,8 @@
+Ref: app/org.videolan.VLC/x86_64/stable
+ID: org.videolan.VLC
+Arch: x86_64
+Branch: stable
+Version: 3.0.20
+Download: 20.0 MB
+Installed: 85.0 MB
+Runtime: org.freedesktop.Platform/x86_64/24.08

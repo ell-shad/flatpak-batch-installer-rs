@@ -1,0 +1,1 @@
+flathub	Flathub	https://dl.flathub.org/repo/	1				https://flathub.org

@@ -5,13 +5,57 @@ on:
     tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v5
+        with:
+          persist-credentials: false
+      - name: Check tag matches Cargo.toml version
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          if [ "${GITHUB_REF_NAME#v}" != "$version" ]; then
+            echo "error: tag $GITHUB_REF_NAME does not match Cargo.toml version $version" >&2
+            exit 1
+          fi
+      - name: Install Linux graphics headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libwayland-dev libx11-dev libgl1-mesa-dev \
+            libegl1-mesa-dev pkg-config desktop-file-utils appstream
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - name: Test
+        run: cargo test --locked --all-targets
+      - name: Audit
+        uses: rustsec/audit-check@e60d118ced3b46aa382eec6fa3ec11d436c7e1b1 # v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Deny
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+        with:
+          command: check
+
   build:
+    needs: [check]
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     strategy:
       fail-fast: false
       matrix:
@@ -37,7 +81,7 @@ jobs:
           toolchain: 1.100.1
       - uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
       - name: Install cargo-auditable
-        run: cargo install cargo-auditable --locked
+        run: cargo install cargo-auditable --version 0.6.6 --locked
       - name: Build release binary
         run: cargo auditable build --release --locked
       - name: Validate metadata
@@ -54,6 +98,15 @@ jobs:
           bash packaging/arch/build-arch.sh
           cd packaging/build
           sha256sum *.deb *.AppImage *.tar.xz *.rpm *.pkg.tar.zst > SHA256SUMS
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            packaging/build/*.deb
+            packaging/build/*.AppImage
+            packaging/build/*.tar.xz
+            packaging/build/*.rpm
+            packaging/build/*.pkg.tar.zst
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v4
         with:
           name: release-${{ matrix.arch }}
@@ -81,6 +134,8 @@ jobs:
   publish:
     needs: [build, sbom]
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v4
         with:

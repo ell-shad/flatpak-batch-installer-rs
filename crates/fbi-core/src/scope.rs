@@ -82,7 +82,7 @@ impl Installation {
                         "invalid installation name: {name:?}"
                     )));
                 }
-                Ok(vec!["--installation".to_owned(), name.clone()])
+                Ok(vec![format!("--installation={name}")])
             }
         }
     }
@@ -147,7 +147,7 @@ mod tests {
         assert_eq!(Installation::System.cli_args().unwrap(), vec!["--system"]);
         assert_eq!(
             Installation::named("laptop").unwrap().cli_args().unwrap(),
-            vec!["--installation", "laptop"]
+            vec!["--installation=laptop"]
         );
         assert!(Installation::named("--evil").is_err());
         assert!(Installation::named("bad name").is_err());

@@ -13,6 +13,12 @@ pub enum FlatpakError {
     RemoteBroken { remote: String, detail: String },
     #[error("remote '{remote}' found in multiple installations; choose an explicit scope")]
     AmbiguousInstallation { remote: String },
+    #[error("remote '{remote}' (url: {url}) needs manual repair: {detail}")]
+    RepairManual {
+        remote: String,
+        url: String,
+        detail: String,
+    },
     #[error("network error: {0}")]
     Network(String),
     #[error("permission denied: {0}")]
@@ -50,12 +56,17 @@ impl FlatpakError {
             }
             Self::RemoteBroken { .. } => Some(
                 "The remote metadata or signing key is broken. Use Repair remote to \
-                 remove and re-add the remote, then download the metadata again."
+                 refresh the metadata and signing key again. The remote is not removed."
                     .to_owned(),
             ),
+            Self::RepairManual { remote, url, .. } => Some(format!(
+                "This remote was not changed automatically. Check its settings and repair it \
+                 by hand:\n  flatpak remote-modify --url=<repo-url> {remote}\n  flatpak update \
+                 --appstream {remote}\nConfigured URL: {url}"
+            )),
             Self::PermissionDenied(_) => Some(
-                "System scope shows an administrator login dialog; approve it and try again. \
-                 User scope needs no password."
+                "System scope may ask for an administrator password (polkit); approve it and \
+                 try again. User scope needs no password."
                     .to_owned(),
             ),
             Self::FlatpakMissing => {

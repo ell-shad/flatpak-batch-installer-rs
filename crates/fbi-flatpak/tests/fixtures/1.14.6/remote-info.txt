@@ -1,0 +1,8 @@
+Ref: app/org.gimp.GIMP/x86_64/stable
+ID: org.gimp.GIMP
+Arch: x86_64
+Branch: stable
+Version: 2.10.38
+Download: 35.4 MB
+Installed: 150.2 MB
+Runtime: org.gnome.Platform/x86_64/46

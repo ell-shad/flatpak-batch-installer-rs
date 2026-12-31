@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Generate a CycloneDX 1.5 SBOM from Cargo.lock (no network needed)."""
+"""Generate a CycloneDX 1.5 SBOM from Cargo.lock (no network needed).
+
+Only runtime and build dependencies reachable from workspace crates are
+included. Dev-only dependencies are excluded (REVIEW-ROADMAP S4).
+"""
 
 from __future__ import annotations
 
@@ -9,6 +13,12 @@ import pathlib
 import re
 import sys
 import tomllib
+
+
+def _dep_name(spec: str) -> str:
+    """First token of a Cargo.lock dependency entry (name or name version)."""
+    parts = spec.split()
+    return parts[0] if parts else spec
 
 
 def main() -> int:
@@ -24,12 +34,53 @@ def main() -> int:
 
     with (root / "Cargo.lock").open("rb") as handle:
         lock = tomllib.load(handle)
+    packages = lock.get("package", [])
+
+    # Normal and build dependencies of each workspace member (not dev-deps).
+    root_names: set[str] = set()
+    for member in ("fbi-core", "fbi-flatpak", "fbi-gui", "fbi-test-support"):
+        manifest = root / "crates" / member / "Cargo.toml"
+        if not manifest.is_file():
+            continue
+        data = tomllib.loads(manifest.read_text(encoding="utf-8"))
+        root_names.add(data.get("package", {}).get("name", member))
+        for section in ("dependencies", "build-dependencies"):
+            for key, value in data.get(section, {}).items():
+                if isinstance(value, dict) and value.get("package"):
+                    root_names.add(value["package"])
+                else:
+                    root_names.add(key)
+
+    by_name: dict[str, list[dict]] = {}
+    for package in packages:
+        name = package.get("name")
+        if name:
+            by_name.setdefault(name, []).append(package)
+
+    reachable: set[tuple[str, str]] = set()
+    queue: list[str] = list(root_names)
+    seen_names: set[str] = set()
+    while queue:
+        name = queue.pop()
+        if name in seen_names:
+            continue
+        seen_names.add(name)
+        for package in by_name.get(name, []):
+            pkg_version = package.get("version", "")
+            key = (name, pkg_version)
+            if key in reachable:
+                continue
+            reachable.add(key)
+            for dep in package.get("dependencies", []):
+                queue.append(_dep_name(dep))
 
     components = []
-    for package in lock.get("package", []):
+    for package in packages:
         name = package.get("name")
         pkg_version = package.get("version")
         if not name or not pkg_version:
+            continue
+        if (name, pkg_version) not in reachable:
             continue
         component = {
             "type": "library",
@@ -53,7 +104,7 @@ def main() -> int:
                     {
                         "type": "application",
                         "name": "fbi-sbom-generator",
-                        "version": "1",
+                        "version": "2",
                     }
                 ]
             },

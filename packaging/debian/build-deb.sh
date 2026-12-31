@@ -41,7 +41,7 @@ Priority: optional
 Architecture: ${ARCH}
 Maintainer: Elshad Guliyev <19703043+ell-shad@users.noreply.github.com>
 Installed-Size: $(du -sk "$PKG/usr" | cut -f1)
-Depends: flatpak, libc6, libgl1, libegl1, libxkbcommon0, libwayland-client0, libx11-6
+Depends: flatpak, libc6 (>= 2.39), libgl1, libegl1, libxkbcommon0, libwayland-client0, libx11-6
 Homepage: https://github.com/ell-shad/flatpak-batch-installer-rs
 Description: Browse the Flathub catalog and install apps in one Flatpak batch
  Flatpak Batch Installer is a graphical app for browsing the Flathub catalog,

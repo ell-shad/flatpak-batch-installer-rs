@@ -1,0 +1,10 @@
+[Application]
+name=org.gimp.GIMP
+runtime=org.gnome.Platform/x86_64/46
+command=gimp
+
+[Context]
+shared=network;
+sockets=x11;session-bus;
+filesystems=host;
+devices=all;

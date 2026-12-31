@@ -33,6 +33,9 @@ pub struct AppEntry {
     /// Screenshot image URLs from AppStream when available.
     #[serde(default)]
     pub screenshots: Vec<String>,
+    /// Remote this entry came from (R5, all-remotes catalog).
+    #[serde(default)]
+    pub remote: Option<RemoteName>,
 }
 
 impl AppEntry {
@@ -58,7 +61,8 @@ impl AppEntry {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum RefKind {
     App,
     Runtime,
@@ -98,9 +102,33 @@ pub struct InstalledRef {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateCandidate {
     pub installation: Installation,
-    pub app_id: AppId,
+    pub reference: crate::full_ref::FullRef,
     pub version: Option<String>,
     pub origin: Option<String>,
+}
+
+/// True when `value` is a bare `.png` file name safe to join under an
+/// AppStream icon directory (no path separator, no leading dot, no `..`).
+pub fn valid_icon_filename(value: &str) -> bool {
+    if value.is_empty() || value.len() > 128 || value.starts_with('.') || !value.ends_with(".png") {
+        return false;
+    }
+    value
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        && !value.contains("..")
+}
+
+/// True when `value` is a cached icon path of the form
+/// `icons/<size>/<bare file name>`.
+pub fn valid_cached_icon_path(value: &str) -> bool {
+    let mut parts = value.split('/');
+    let (Some("icons"), Some(size), Some(file), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    matches!(size, "64x64" | "128x128") && valid_icon_filename(file)
 }
 
 /// One configured Flatpak remote.
@@ -109,6 +137,12 @@ pub struct RemoteSummary {
     pub name: RemoteName,
     pub title: Option<String>,
     pub url: Option<String>,
+    pub disabled: bool,
+    pub priority: Option<String>,
+    pub subset: Option<String>,
+    pub filter: Option<String>,
+    pub options: Option<String>,
+    pub homepage: Option<String>,
 }
 
 impl RemoteSummary {
@@ -119,4 +153,32 @@ impl RemoteSummary {
             _ => self.name.to_string(),
         }
     }
+
+    /// True when the remote options disable GPG verification.
+    pub fn no_gpg_verify(&self) -> bool {
+        self.options
+            .as_deref()
+            .is_some_and(|options| option_tokens(options).any(|token| token == "no-gpg-verify"))
+    }
+
+    /// True when the remote has a subset configured.
+    pub fn filtered(&self) -> bool {
+        self.filter.as_deref().is_some_and(|v| !v.trim().is_empty())
+            || self
+                .options
+                .as_deref()
+                .is_some_and(|options| option_tokens(options).any(|token| token == "filtered"))
+    }
+
+    /// True when the remote has a subset configured.
+    pub fn has_subset(&self) -> bool {
+        self.subset.as_deref().is_some_and(|v| !v.trim().is_empty())
+    }
+}
+
+fn option_tokens(options: &str) -> impl Iterator<Item = &str> {
+    options
+        .split([';', ',', ' '])
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
 }

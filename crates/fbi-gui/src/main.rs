@@ -70,7 +70,7 @@ fn install_panic_hook(state: &Path) {
             "Flatpak Batch Installer crash report\nversion: {}\ntime: {stamp}\nlocation: {location}\nmessage: {payload}\n\n{backtrace}\n",
             env!("CARGO_PKG_VERSION")
         );
-        let _ = fs::write(&path, report);
+        let _ = fbi_core::atomic_write(&path, report.as_bytes());
         previous(info);
         let _ = rfd::MessageDialog::new()
             .set_level(rfd::MessageLevel::Error)

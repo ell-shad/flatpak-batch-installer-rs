@@ -13,6 +13,14 @@ use nix::unistd::Pid;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
+
+/// Maximum captured bytes per stream for `run_capture` (32 MiB).
+const MAX_CAPTURE_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum bytes kept for one streamed line before it is split (8 KiB).
+const MAX_LINE_BYTES: usize = 8 * 1024;
+/// Bound on waiting for reader tasks after the child has exited.
+const READER_JOIN_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputStream {
@@ -172,7 +180,7 @@ fn command_for(spec: &CommandSpec) -> Command {
     command
 }
 
-fn spawn_command(spec: &CommandSpec) -> Result<Child, FlatpakError> {
+async fn spawn_command(spec: &CommandSpec) -> Result<Child, FlatpakError> {
     const MAX_BUSY_RETRIES: u32 = 20;
     let mut retries = 0;
     loop {
@@ -183,44 +191,107 @@ fn spawn_command(spec: &CommandSpec) -> Result<Child, FlatpakError> {
                     && retries < MAX_BUSY_RETRIES =>
             {
                 retries += 1;
-                std::thread::sleep(Duration::from_millis(5));
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
             Err(error) => return Err(map_spawn_error(error)),
         }
     }
 }
 
+async fn read_capped<R: AsyncRead + Unpin>(mut reader: R, cap: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let room = cap.saturating_sub(out.len());
+                if room > 0 {
+                    let take = room.min(n);
+                    out.extend_from_slice(&chunk[..take]);
+                }
+                // Keep draining so the child never blocks on a full pipe.
+            }
+        }
+    }
+    out
+}
+
+async fn finish_reader(task: Option<JoinHandle<Vec<u8>>>) -> Vec<u8> {
+    let Some(mut task) = task else {
+        return Vec::new();
+    };
+    match tokio::time::timeout(READER_JOIN_TIMEOUT, &mut task).await {
+        Ok(Ok(data)) => data,
+        _ => {
+            task.abort();
+            Vec::new()
+        }
+    }
+}
+
 /// Run a bounded read operation and capture stdout/stderr.
+///
+/// Output is capped at 32 MiB per stream. On timeout the whole process group
+/// is signalled, first SIGTERM then SIGKILL, so grandchildren cannot keep
+/// running or hold the pipes open.
 pub async fn run_capture(spec: CommandSpec, timeout: Duration) -> Result<Captured, FlatpakError> {
-    let child = spawn_command(&spec)?;
-    let output = tokio::time::timeout(timeout, child.wait_with_output())
-        .await
-        .map_err(|_| FlatpakError::Timeout {
-            seconds: timeout.as_secs(),
-        })?
-        .map_err(|error| FlatpakError::Io(error.to_string()))?;
+    let mut child = spawn_command(&spec).await?;
+    let pid = child.id();
+    let stdout_task = child
+        .stdout
+        .take()
+        .map(|reader| tokio::spawn(read_capped(reader, MAX_CAPTURE_BYTES)));
+    let stderr_task = child
+        .stderr
+        .take()
+        .map(|reader| tokio::spawn(read_capped(reader, MAX_CAPTURE_BYTES)));
+    let status = match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(result) => result.map_err(|error| FlatpakError::Io(error.to_string()))?,
+        Err(_) => {
+            terminate_group(pid, Signal::SIGTERM);
+            let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
+            terminate_group(pid, Signal::SIGKILL);
+            let _ = child.wait().await;
+            if let Some(task) = stdout_task {
+                task.abort();
+            }
+            if let Some(task) = stderr_task {
+                task.abort();
+            }
+            return Err(FlatpakError::Timeout {
+                seconds: timeout.as_secs(),
+            });
+        }
+    };
+    // Clean up any group member left behind by the leader.
+    terminate_group(pid, Signal::SIGKILL);
+    let stdout = finish_reader(stdout_task).await;
+    let stderr = finish_reader(stderr_task).await;
     Ok(Captured {
-        exit_code: output.status.code().unwrap_or(1),
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        exit_code: status.code().unwrap_or(1),
+        stdout: String::from_utf8_lossy(&stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
     })
 }
 
+/// Wait for the leader to exit within `grace`. On expiry, or after the leader
+/// exits, kill the whole process group so grandchildren that ignore SIGTERM
+/// cannot hold the pipes open.
 async fn wait_with_grace(
     child: &mut Child,
     pid: Option<u32>,
     grace: Duration,
 ) -> Result<std::process::ExitStatus, FlatpakError> {
-    match tokio::time::timeout(grace, child.wait()).await {
-        Ok(result) => result.map_err(|error| FlatpakError::Io(error.to_string())),
+    let result = match tokio::time::timeout(grace, child.wait()).await {
+        Ok(result) => result,
         Err(_) => {
             terminate_group(pid, Signal::SIGKILL);
-            child
-                .wait()
-                .await
-                .map_err(|error| FlatpakError::Io(error.to_string()))
+            child.wait().await
         }
-    }
+    };
+    terminate_group(pid, Signal::SIGKILL);
+    result.map_err(|error| FlatpakError::Io(error.to_string()))
 }
 
 async fn read_lines<R: AsyncRead + Unpin>(
@@ -243,6 +314,11 @@ async fn read_lines<R: AsyncRead + Unpin>(
                         }
                     } else {
                         buffer.push(byte);
+                        if buffer.len() >= MAX_LINE_BYTES {
+                            let text = String::from_utf8_lossy(&buffer).into_owned();
+                            buffer.clear();
+                            let _ = tx.send(EngineEvent::Line { stream, text }).await;
+                        }
                     }
                 }
             }
@@ -255,11 +331,23 @@ async fn read_lines<R: AsyncRead + Unpin>(
     }
 }
 
+async fn join_bounded<T>(task: JoinHandle<T>) {
+    let mut task = task;
+    if tokio::time::timeout(READER_JOIN_TIMEOUT, &mut task)
+        .await
+        .is_err()
+    {
+        task.abort();
+    }
+}
+
 /// Stream output lines live while the process runs.
 ///
 /// The child runs in its own process group. Cancellation or timeout sends
-/// SIGTERM to the group, waits `grace`, then sends SIGKILL. Exit codes:
-/// 124 on timeout, 130 on cancellation, otherwise the child exit code.
+/// SIGTERM to the group, waits `grace`, then sends SIGKILL. After the leader
+/// exits the group is killed again so lingering grandchildren cannot keep the
+/// pipes open. Exit codes: 124 on timeout, 130 on cancellation, otherwise the
+/// child exit code. An already-cancelled token returns before spawning.
 pub async fn run_streaming(
     spec: CommandSpec,
     events: Option<mpsc::Sender<EngineEvent>>,
@@ -267,7 +355,17 @@ pub async fn run_streaming(
     timeout: Option<Duration>,
     grace: Duration,
 ) -> Result<StreamOutcome, FlatpakError> {
-    let mut child = spawn_command(&spec)?;
+    if cancel.is_cancelled() {
+        if let Some(tx) = &events {
+            let _ = tx.send(EngineEvent::Finished { exit_code: 130 }).await;
+        }
+        return Ok(StreamOutcome {
+            exit_code: 130,
+            cancelled: true,
+            timed_out: false,
+        });
+    }
+    let mut child = spawn_command(&spec).await?;
     let pid = child.id();
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -323,13 +421,15 @@ pub async fn run_streaming(
     };
     let status = status_result?;
 
+    // Kill leftover group members before waiting for the reader tasks.
+    terminate_group(pid, Signal::SIGKILL);
     if let Some(task) = stdout_task {
-        let _ = task.await;
+        join_bounded(task).await;
     }
     if let Some(task) = stderr_task {
-        let _ = task.await;
+        join_bounded(task).await;
     }
-    let _ = forward.await;
+    join_bounded(forward).await;
 
     let exit_code = if cancelled {
         130
@@ -454,6 +554,100 @@ mod tests {
         .unwrap();
         assert!(outcome.cancelled);
         assert_eq!(outcome.exit_code, 130);
+    }
+
+    #[tokio::test]
+    async fn cancel_with_grandchild_ignoring_term_returns_quickly() {
+        let cancel = CancelToken::new();
+        let trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            trigger.cancel();
+        });
+        let start = tokio::time::Instant::now();
+        let outcome = run_streaming(
+            sh("(trap '' TERM; sleep 6) & wait"),
+            None,
+            cancel,
+            None,
+            Duration::from_millis(300),
+        )
+        .await
+        .unwrap();
+        assert!(outcome.cancelled);
+        assert!(
+            start.elapsed() < Duration::from_millis(300 + 1500),
+            "cancel took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_before_start_does_not_spawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("spawned");
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        let outcome = run_streaming(
+            sh(&format!("touch '{}'", marker.display())),
+            None,
+            cancel,
+            None,
+            Duration::from_millis(100),
+        )
+        .await
+        .unwrap();
+        assert!(outcome.cancelled);
+        assert_eq!(outcome.exit_code, 130);
+        assert!(!marker.exists());
+    }
+
+    #[tokio::test]
+    async fn long_lines_are_split_and_capture_is_capped() {
+        let (tx, mut rx) = mpsc::channel(32);
+        let task = tokio::spawn(async move {
+            run_streaming(
+                sh("head -c 20000 /dev/zero | tr '\\0' 'x'"),
+                Some(tx),
+                CancelToken::new(),
+                None,
+                Duration::from_millis(200),
+            )
+            .await
+        });
+        let mut lines = Vec::new();
+        while let Some(EngineEvent::Line { text, .. }) = rx.recv().await {
+            lines.push(text);
+        }
+        task.await.unwrap().unwrap();
+        assert!(lines.len() >= 3);
+        assert!(lines.iter().all(|line| line.len() <= MAX_LINE_BYTES));
+        assert_eq!(lines.concat().len(), 20_000);
+
+        let captured = run_capture(
+            sh("head -c 200000 /dev/zero | tr '\\0' 'y'"),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(captured.stdout.len(), 200_000);
+    }
+
+    #[tokio::test]
+    async fn capture_timeout_kills_the_process_group() {
+        let start = tokio::time::Instant::now();
+        let error = run_capture(
+            sh("(trap '' TERM; sleep 6) & wait"),
+            Duration::from_millis(150),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, FlatpakError::Timeout { .. }));
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "capture timeout took {:?}",
+            start.elapsed()
+        );
     }
 
     #[tokio::test]

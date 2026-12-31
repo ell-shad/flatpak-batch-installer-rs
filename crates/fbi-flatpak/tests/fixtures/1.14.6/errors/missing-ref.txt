@@ -1,0 +1,1 @@
+error: No such ref 'app/org.example.Missing/x86_64/stable' in remote flathub
