@@ -20,7 +20,7 @@ tokio = { version = "1", features = ["process", "rt", "io-util", "time", "sync",
 # REVIEW-ROADMAP T3/N1: HTTPS download of the built-in .flatpakrepo during remote repair.
 ureq = "3"
 # REVIEW-ROADMAP R1: show the SHA-256 of the GPG key in a .flatpakrepo before adding it.
-sha2 = "0.10"
+sha2 = "0.11"
 # REVIEW-ROADMAP R1: write the downloaded .flatpakrepo to a temporary file for remote-add.
 tempfile = "3"
 
